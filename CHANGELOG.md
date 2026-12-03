@@ -27,6 +27,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.3 → 0.4 upgrade steps.
+
+### Added
+
+- A claimed `https` URI (RFC 8252 §7.2, e.g. `https://app.example.com/oauth/callback`) is accepted
+  as the `redirectUri` on iOS and Android: an `https` callback of `ASWebAuthenticationSession` on
+  iOS 17.4+ / macOS 14.4+ (`apple-app-site-association` with a `webcredentials` entry) and a
+  verified App Link on Android (`assetlinks.json`). It is the recommended choice: the server reuses
+  the user's stored consent for a claimed `https` redirect, so the consent screen no longer shows at
+  every sign-in, which it does for a private-use scheme (RFC 8252 §8.6).
+- `RakomiProvider(preferEphemeralBrowserSession:)` and `RakomiAuth(preferEphemeralBrowserSession:)`
+  (default `true`, as before, like React Native's `browserPreferEphemeralSession` and Swift's
+  `prefersEphemeralWebBrowserSession`): pass `false` for a browser session that shares cookies with
+  the system browser.
+
+### Changed
+
+- **Breaking:** `RakomiNativeAdapter.launchSystemBrowser(url, callbackScheme:)` is
+  `launchSystemBrowser(url, callbackUri:, preferEphemeral:)`: the adapter receives the whole redirect URI, because an
+  `https` callback is matched on host and path. A custom adapter must adopt the new signature.
+- **Breaking:** on mobile and desktop, plain `http`, an `https` URI on a loopback or `localhost` host
+  and an `https` URI with user information are refused as `redirectUri` (`ArgumentError`).
+- **Breaking:** `RakomiNativeAdapter` has a `supportsHttpsCallback` getter; a custom adapter must
+  implement it (`true` when its browser can return a claimed `https` redirect on the device).
+
+### Fixed
+
+- An `https` `redirectUri` on iOS before 17.4 or macOS before 14.4 fails closed with
+  `SdkError(code: invalidConfig, reason: oauthRedirectMismatch, errorMessage:
+  "redirect_uri_https_unsupported_os")` before the browser opens, as in the Swift SDK. Before, the
+  browser took `https` as a custom callback scheme and sign-in never returned.
+
 ## [0.3.0] - 2026-12-03
 
 API version: /v1

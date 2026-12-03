@@ -59,19 +59,24 @@ class _NullJwksStorage implements JwksStorage {
 /// exercised for real, only the browser and the two HTTP legs are faked.
 class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
   Uri? capturedAuthorizeUrl;
+  Uri? capturedCallbackUri;
+  bool? capturedPreferEphemeral;
   String? forcedCallbackQuery;
   Object? forcedLaunchError;
 
   @override
   Future<String> launchSystemBrowser(
     Uri url, {
-    required String callbackScheme,
+    required Uri callbackUri,
+    required bool preferEphemeral,
   }) async {
     capturedAuthorizeUrl = url;
+    capturedCallbackUri = callbackUri;
+    capturedPreferEphemeral = preferEphemeral;
     if (forcedLaunchError != null) throw forcedLaunchError!;
     final state = url.queryParameters['state']!;
     final query = forcedCallbackQuery ?? 'code=auth_code_xyz&state=$state';
-    return '$_kRedirectUri?$query';
+    return '$callbackUri?$query';
   }
 }
 
@@ -83,10 +88,12 @@ class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
 _buildAuth({
   required String apiBaseUrl,
   String? clientId,
+  bool? preferEphemeralBrowserSession,
+  bool httpsCallback = true,
   Map<String, http.Response Function(http.Request)> handlers = const {},
 }) {
   final requests = <http.Request>[];
-  final adapter = _RecordingBrowserAdapter();
+  final adapter = _RecordingBrowserAdapter()..httpsCallback = httpsCallback;
   final jwksBody = testJwksBody();
   adapter.mockClient = http_test.MockClient((http.Request r) async {
     requests.add(r);
@@ -110,16 +117,28 @@ _buildAuth({
     storage: _NullJwksStorage(),
     httpClient: adapter.mockClient,
   );
-  final auth = RakomiAuth(
-    tenantId: _kTenant,
-    publishableKey: 'pk_test',
-    apiBaseUrl: apiBaseUrl,
-    issuer: _kIssuer,
-    audience: _kAudience,
-    clientId: clientId,
-    adapter: adapter,
-    jwksCache: jwks,
-  );
+  final auth = preferEphemeralBrowserSession == null
+      ? RakomiAuth(
+          tenantId: _kTenant,
+          publishableKey: 'pk_test',
+          apiBaseUrl: apiBaseUrl,
+          issuer: _kIssuer,
+          audience: _kAudience,
+          clientId: clientId,
+          adapter: adapter,
+          jwksCache: jwks,
+        )
+      : RakomiAuth(
+          tenantId: _kTenant,
+          publishableKey: 'pk_test',
+          apiBaseUrl: apiBaseUrl,
+          issuer: _kIssuer,
+          audience: _kAudience,
+          clientId: clientId,
+          preferEphemeralBrowserSession: preferEphemeralBrowserSession,
+          adapter: adapter,
+          jwksCache: jwks,
+        );
   return (auth: auth, adapter: adapter, requests: requests);
 }
 
@@ -301,6 +320,116 @@ void main() {
         expect(params['provider'], 'github');
       },
     );
+  });
+
+  group('claimed https redirect (RFC 8252 §7.2)', () {
+    test(
+      'is the redirect_uri, the browser callback and the exchange redirect_uri',
+      () async {
+        const claimed = 'https://app.example.com/oauth/callback';
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        final state = await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: claimed,
+        );
+        expect(
+          built.adapter.capturedAuthorizeUrl!.queryParameters['redirect_uri'],
+          claimed,
+        );
+        expect(built.adapter.capturedCallbackUri, Uri.parse(claimed));
+        final call = built.requests.firstWhere(
+          (r) => r.url.path == '/oauth/token',
+        );
+        expect(Uri(query: call.body).queryParameters['redirect_uri'], claimed);
+        expect(state, isA<AuthStateAuthenticated>());
+      },
+    );
+  });
+
+  // iOS before 17.4 / macOS before 14.4: no `https` callback for
+  // ASWebAuthenticationSession; flutter_web_auth_2 would pass `https` as a
+  // custom scheme and the sheet would never return. Same refusal as Swift.
+  group('claimed https redirect on an OS without https callbacks', () {
+    test(
+      'fails closed with redirect_uri_https_unsupported_os, opens no browser, '
+      'makes no network call',
+      () async {
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          httpsCallback: false,
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        final state = await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: 'https://app.example.com/oauth/callback',
+        );
+        expect(state, isA<AuthStateError>());
+        final error = (state as AuthStateError).error;
+        expect(error.code, SdkErrorCode.invalidConfig);
+        expect(error.reason, SdkErrorReason.oauthRedirectMismatch);
+        expect(error.errorMessage, 'redirect_uri_https_unsupported_os');
+        expect(built.adapter.capturedAuthorizeUrl, isNull);
+        expect(built.requests, isEmpty);
+      },
+    );
+
+    test('a private-use scheme still signs in there', () async {
+      final built = _buildAuth(
+        apiBaseUrl: 'https://api.example.com',
+        clientId: 'oauth_client_test',
+        httpsCallback: false,
+        handlers: {
+          '/.well-known/openid-configuration': (r) =>
+              _discoveryOk('https://accounts.example.com/authorize'),
+          '/oauth/token': (r) => _tokenOk(),
+        },
+      );
+      final state = await performSocialSignIn(
+        built.auth,
+        SocialProvider.google,
+        redirectUri: _kRedirectUri,
+      );
+      expect(state, isA<AuthStateAuthenticated>());
+    });
+  });
+
+  group('ephemeral browser session', () {
+    for (final ephemeral in <bool?>[null, true, false]) {
+      test('preferEphemeralBrowserSession=$ephemeral reaches the browser '
+          '(default true)', () async {
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          preferEphemeralBrowserSession: ephemeral,
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: _kRedirectUri,
+        );
+        expect(built.adapter.capturedPreferEphemeral, ephemeral ?? true);
+      });
+    }
   });
 
   group('code exchange — POST /oauth/token', () {

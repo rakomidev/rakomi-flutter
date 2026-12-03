@@ -46,6 +46,7 @@ class RakomiAuth extends ChangeNotifier {
     required this.adapter,
     required this.jwksCache,
     this.clientId,
+    this.preferEphemeralBrowserSession = true,
     Duration refreshLeadtime = kDefaultRefreshLeadtime,
     Duration freshAuthWindow = const Duration(seconds: 30),
     this.requireBiometricUnlock = false,
@@ -76,6 +77,16 @@ class RakomiAuth extends ChangeNotifier {
   /// the SDK fails closed (see `oauth/social_auth.dart`) rather than opening
   /// a browser session that can never complete.
   final String? clientId;
+
+  /// Whether the sign-in browser runs as an ephemeral session
+  /// (`preferEphemeral` of `flutter_web_auth_2`: an ephemeral
+  /// `ASWebAuthenticationSession` on iOS/macOS, an ephemeral Custom/Auth Tab on
+  /// Android where the browser supports it). Defaults to `true`, like
+  /// `browserPreferEphemeralSession` of the React Native SDK and
+  /// `prefersEphemeralWebBrowserSession` of the Swift SDK: no cookies shared
+  /// with the system browser and no iOS "wants to use … to sign in" prompt,
+  /// but the hosted login does not remember the user between sign-ins.
+  final bool preferEphemeralBrowserSession;
   final RakomiNativeAdapter adapter;
   final JwksCache jwksCache;
   final Duration _refreshLeadtime;

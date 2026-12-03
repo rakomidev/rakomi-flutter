@@ -1,54 +1,50 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rakomi_flutter/src/oauth/social_auth.dart';
 
 void main() {
   group('redirectUri scheme guard', () {
-    Future<void> expectThrows(String redirectUri) async {
-      // We exercise the static guard path via performSocialSignIn; the
-      // assertion fires before any network IO so we can use a stub auth.
-      // Just call the function and expect the synchronous throw.
-      expect(() async {
-        // Build a fake RakomiAuth — direct construction needs a JwksCache,
-        // skip and use the validated `Uri.parse` + scheme check inline.
-        // Equivalent guard tested via a tiny replication here:
-        final uri = Uri.parse(redirectUri);
-        const banned = <String>{
-          'javascript',
-          'data',
-          'file',
-          'vbscript',
-          'about',
-        };
-        if (banned.contains(uri.scheme.toLowerCase())) {
-          throw ArgumentError.value(
-            redirectUri,
-            'redirectUri',
-            'Banned scheme',
-          );
-        }
-      }, throwsA(isA<ArgumentError>()));
+    for (final uri in <String>[
+      'javascript:alert(1)',
+      'data:text/html,<x>',
+      'file:///etc/passwd',
+      'vbscript:msgbox',
+      'about:blank',
+    ]) {
+      test('rejects $uri on every platform', () {
+        expect(nativeRedirectUriError(uri, isWeb: false), isNotNull);
+        expect(nativeRedirectUriError(uri, isWeb: true), isNotNull);
+      });
     }
 
-    test(
-      'rejects javascript: scheme',
-      () async => expectThrows('javascript:alert(1)'),
-    );
-    test(
-      'rejects data: scheme',
-      () async => expectThrows('data:text/html,<x>'),
-    );
-    test(
-      'rejects file: scheme',
-      () async => expectThrows('file:///etc/passwd'),
-    );
-    test(
-      'rejects vbscript: scheme',
-      () async => expectThrows('vbscript:msgbox'),
-    );
-    test('rejects about: scheme', () async => expectThrows('about:blank'));
-
     test('accepts a reverse-DNS custom scheme on mobile', () {
-      final u = Uri.parse('com.example.myapp://callback');
-      expect(u.scheme, equals('com.example.myapp'));
+      expect(
+        nativeRedirectUriError('com.example.myapp://callback', isWeb: false),
+        isNull,
+      );
     });
+
+    // RFC 8252 §7.2: a claimed https redirect (App Links / Universal Links).
+    test('accepts a claimed https URI on mobile', () {
+      expect(
+        nativeRedirectUriError(
+          'https://app.example.com/oauth/callback',
+          isWeb: false,
+        ),
+        isNull,
+      );
+    });
+
+    for (final uri in <String>[
+      'http://app.example.com/callback',
+      'http://127.0.0.1:8080/callback',
+      'https://localhost/callback',
+      'https://127.0.0.1/callback',
+      'https://[::1]/callback',
+      'https://user:pw@app.example.com/callback',
+    ]) {
+      test('rejects $uri on mobile', () {
+        expect(nativeRedirectUriError(uri, isWeb: false), isNotNull);
+      });
+    }
   });
 }

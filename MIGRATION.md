@@ -2,6 +2,32 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.3 → 0.4
+
+Update the dependency to `rakomi_flutter: 0.4.0` (exact pin on the 0.x line).
+
+### Claimed `https` redirect URIs
+
+`redirectUri` may be a claimed `https` URI (RFC 8252 §7.2). Register the exact URI on the OAuth
+client, then:
+
+- iOS 17.4+ / macOS 14.4+ (earlier versions refuse an `https` `redirectUri` with
+  `redirect_uri_https_unsupported_os`; use a custom scheme there): serve `https://<your domain>/.well-known/apple-app-site-association` with a
+  `webcredentials` entry naming your app (`<Team ID>.<bundle id>`) and add the Associated Domains
+  entitlement `webcredentials:<your domain>`.
+- Android: serve `https://<your domain>/.well-known/assetlinks.json` naming your package and signing
+  certificate, and declare the `flutter_web_auth_2` `CallbackActivity` with an
+  `android:autoVerify="true"` intent filter for `https://<your domain>/<path>`.
+
+### Custom native adapters
+
+`launchSystemBrowser(url, callbackScheme:)` is now
+`launchSystemBrowser(url, callbackUri:, preferEphemeral:)`; it receives the whole redirect URI and
+whether to run an ephemeral session (`RakomiAuth.preferEphemeralBrowserSession`, default `true`).
+Implement `bool get supportsHttpsCallback`: `true` when your browser can return a claimed `https`
+redirect on the device (for `ASWebAuthenticationSession`: iOS 17.4+ / macOS 14.4+). Sign-in with
+an `https` `redirectUri` fails closed with `redirect_uri_https_unsupported_os` where it is `false`.
+
 ## 0.2 → 0.3
 
 Update the dependency to `rakomi_flutter: 0.3.0` (exact pin on the 0.x line).

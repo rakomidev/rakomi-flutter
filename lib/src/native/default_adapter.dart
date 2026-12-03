@@ -1,8 +1,9 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:app_links/app_links.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/widgets.dart'
     show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -12,6 +13,7 @@ import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'adapter.dart';
+import 'https_callback.dart';
 import 'pinned_http_client.dart';
 
 /// Default adapter wiring the platform plugins:
@@ -138,14 +140,31 @@ class DefaultRakomiNativeAdapter extends RakomiNativeAdapter
   @override
   Future<String> launchSystemBrowser(
     Uri url, {
-    required String callbackScheme,
+    required Uri callbackUri,
+    required bool preferEphemeral,
   }) {
+    final scheme = callbackUri.scheme.toLowerCase();
+    final https = scheme == 'https';
     return FlutterWebAuth2.authenticate(
       url: url.toString(),
-      callbackUrlScheme: callbackScheme,
-      options: const FlutterWebAuth2Options(preferEphemeral: true),
+      callbackUrlScheme: scheme,
+      options: FlutterWebAuth2Options(
+        preferEphemeral: preferEphemeral,
+        // A claimed `https` callback is matched on host and path.
+        httpsHost: https ? callbackUri.host : null,
+        httpsPath: https
+            ? (callbackUri.path.isEmpty ? '/' : callbackUri.path)
+            : null,
+      ),
     );
   }
+
+  @override
+  bool get supportsHttpsCallback => httpsCallbackSupported(
+    platform: defaultTargetPlatform,
+    isWeb: kIsWeb,
+    operatingSystemVersion: kIsWeb ? '' : Platform.operatingSystemVersion,
+  );
 
   // ─── Deep links ─────────────────────────────────────────────────────── //
 
