@@ -837,13 +837,13 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "pkg:pub/rakomi_flutter@0.2.0",
+      "bom-ref": "pkg:pub/rakomi_flutter@0.3.0",
       "name": "rakomi_flutter",
-      "purl": "pkg:pub/rakomi_flutter@0.2.0",
+      "purl": "pkg:pub/rakomi_flutter@0.3.0",
       "type": "library",
-      "version": "0.2.0"
+      "version": "0.3.0"
     },
-    "timestamp": "2026-11-22T11:40:08Z",
+    "timestamp": "2026-12-03T16:07:53Z",
     "tools": [
       {
         "name": "rakomi-flutter-sbom-generator",
@@ -852,7 +852,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:a7cf13de-6070-49d5-9c40-790725727e8f",
+  "serialNumber": "urn:uuid:c7b50dec-d1de-4d56-8edb-8ad74b356300",
   "specVersion": "1.5",
   "version": 1
 }

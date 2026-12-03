@@ -32,7 +32,10 @@ class RakomiSignInButton extends StatelessWidget {
     if (clientId == null || clientId.isEmpty) return const SizedBox.shrink();
     final providerWidget = context
         .findAncestorWidgetOfExactType<RakomiProvider>();
-    final redirectUri = providerWidget?.redirectUri ?? 'rakomi://callback';
+    // Fail closed, like a missing clientId: with no RakomiProvider above there is no registered redirect URI (a
+    // made-up fallback is a URI the server never registered).
+    if (providerWidget == null) return const SizedBox.shrink();
+    final redirectUri = providerWidget.redirectUri;
     final text = label ?? 'Continue with ${provider.wire}';
     return Semantics(
       button: true,

@@ -15,7 +15,9 @@ import 'package:rakomi_flutter/rakomi_flutter.dart';
 
 void main() => runApp(MaterialApp(home: RakomiProvider(
   publishableKey: 'pk_live_…',
-  redirectUri: 'myapp://callback',
+  // The exact `iss` of the environment whose tokens your app receives. No default.
+  issuer: 'https://api.rakomi.com/t/tn_…',
+  redirectUri: 'com.example.myapp://callback',
   child: RakomiAuthGate(
     signedIn: (ctx, user) => RakomiUserAvatar(),
     signedOut: (ctx) => RakomiSignInForm(
@@ -93,6 +95,13 @@ callback. The recommended remediation is **Universal Links** (Android App
 Links). This SDK currently supports custom schemes only; Universal Links
 support is planned.
 
+The scheme must be a reverse-DNS name (RFC 8252 §7.1), ideally your
+application ID, such as `com.example.myapp://callback` or
+`com.example.myapp:/callback`. `performSocialSignIn` (and the sign-in
+widgets) throw an `ArgumentError` naming the reason for a `redirectUri` the
+server would not register: a bare scheme such as `myapp://`, a URI with
+neither a host nor a path, a fragment or a `*`.
+
 ## Provisioning & code-signing
 
 - iOS: register your scheme in `Info.plist > CFBundleURLTypes`. For Universal
@@ -112,8 +121,8 @@ support is planned.
     <string>your.app.bundle.id</string>
     <key>CFBundleURLSchemes</key>
     <array>
-      <!-- Replace `myapp` with the scheme you passed to RakomiProvider(redirectUri:). -->
-      <string>myapp</string>
+      <!-- Replace `com.example.myapp` with the scheme you passed to RakomiProvider(redirectUri:). -->
+      <string>com.example.myapp</string>
     </array>
   </dict>
 </array>
@@ -127,8 +136,8 @@ support is planned.
     <action android:name="android.intent.action.VIEW" />
     <category android:name="android.intent.category.DEFAULT" />
     <category android:name="android.intent.category.BROWSABLE" />
-    <!-- Replace `myapp` with the scheme you passed to RakomiProvider(redirectUri:). -->
-    <data android:scheme="myapp" android:host="callback" />
+    <!-- Replace `com.example.myapp` with the scheme you passed to RakomiProvider(redirectUri:). -->
+    <data android:scheme="com.example.myapp" android:host="callback" />
   </intent-filter>
 </activity>
 ```

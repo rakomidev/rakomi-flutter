@@ -130,19 +130,20 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
   Future<void> _provider(RakomiAuth auth, SocialProvider provider) async {
     setState(() => _busy = true);
     auth.emitAppState(AuthEventType.signInAttempted, AuthEventSeverity.info);
-    await performSocialSignIn(
-      auth,
-      provider,
-      redirectUri: _resolveRedirect(auth),
-    );
+    final redirectUri = _resolveRedirect();
+    if (redirectUri != null) {
+      await performSocialSignIn(auth, provider, redirectUri: redirectUri);
+    }
     if (mounted) setState(() => _busy = false);
   }
 
-  String _resolveRedirect(RakomiAuth auth) {
+  String? _resolveRedirect() {
     // The provider passes redirectUri through context — keep this widget
-    // self-contained by reading from the provider widget directly.
+    // self-contained by reading from the provider widget directly. No provider
+    // above: no registered redirect URI, so no social sign-in (fail closed,
+    // never a made-up fallback the server never registered).
     final provider = context.findAncestorWidgetOfExactType<RakomiProvider>();
-    return provider?.redirectUri ?? 'rakomi://callback';
+    return provider?.redirectUri;
   }
 
   @override

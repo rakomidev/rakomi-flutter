@@ -11,6 +11,7 @@ import '../auth/social_provider.dart';
 import '../internal/http_client.dart';
 import '../internal/version.dart';
 import 'oauth_state.dart';
+import 'redirect_uri_shape.dart';
 
 /// OAuth/PKCE flow orchestration — standard RFC 8252 browser-based
 /// Authorization Code + PKCE (RFC 7636 S256), the SAME contract
@@ -333,6 +334,7 @@ Future<AuthState> performSocialSignIn(
   //   http/https/javascript/data/file/vbscript/about.
   // - Web: https:// is permitted (popup `postMessage` flow).
   // - All platforms: javascript/data/file/vbscript/about always rejected.
+  // - All platforms: the server's registration shape (redirectUriShapeError).
   final uri = Uri.tryParse(redirectUri);
   if (uri == null) {
     throw ArgumentError.value(redirectUri, 'redirectUri', 'Not a valid URI');
@@ -354,6 +356,17 @@ Future<AuthState> performSocialSignIn(
         'On mobile/desktop, redirectUri MUST be a custom URL scheme — got $scheme',
       );
     }
+  }
+  // The shape the server requires to register the URI on the client: a
+  // reverse-DNS private-use scheme (RFC 8252 §7.1) with a host or a path,
+  // https, or http on a loopback host; no fragment, no wildcard.
+  final shapeError = redirectUriShapeError(redirectUri);
+  if (shapeError != null) {
+    throw ArgumentError.value(
+      redirectUri,
+      'redirectUri',
+      'Cannot be registered on an OAuth client: $shapeError',
+    );
   }
   return auth.signInWithProviderImpl(provider, redirectUri: redirectUri);
 }

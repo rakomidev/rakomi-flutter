@@ -264,6 +264,159 @@ void main() {
     });
   });
 
+  group('sign-up binding', () {
+    const b1 =
+        '1111111111111111111111111111111111111111111111111111111111111111';
+    String bind(int n) => n.toRadixString(16) * 64;
+    http.Response ok(Map<String, Object?> m) => http.Response(
+      jsonEncode(m),
+      200,
+      headers: <String, String>{'content-type': 'application/json'},
+    );
+    Map<String, Object?> sent(List<http.Request> reqs, String path) =>
+        jsonDecode(reqs.lastWhere((r) => r.url.path == path).body)
+            as Map<String, Object?>;
+
+    Future<
+      ({
+        RakomiAuth auth,
+        List<http.Request> requests,
+        List<String> resendAnswers,
+      })
+    >
+    flow({String registerBinding = b1}) async {
+      final answers = <String>[];
+      final built = _buildAuth({
+        '/v1/auth/register': (r) =>
+            ok({'message': 'ok', 'signup_binding': registerBinding}),
+        '/v1/auth/resend-verification': (r) =>
+            ok({'signup_binding': answers.removeAt(0)}),
+        '/v1/auth/verify-email': (r) => ok({
+          'email': 'new@example.com',
+          'already_verified': false,
+          'credentials_reset': true,
+        }),
+      });
+      await built.auth.signUp(
+        email: 'new@example.com',
+        password: 'hunter2000',
+        consent: true,
+      );
+      return (
+        auth: built.auth,
+        requests: built.requests,
+        resendAnswers: answers,
+      );
+    }
+
+    test('register keeps the binding; verify sends the list as an array and '
+        'reports credentials_reset, email, already_verified', () async {
+      final f = await flow();
+      final result = await f.auth.verifyEmail('tok');
+      expect(sent(f.requests, '/v1/auth/verify-email')['signup_binding'], [b1]);
+      expect(sent(f.requests, '/v1/auth/verify-email')['token'], 'tok');
+      expect(result.ok, isTrue);
+      expect(result.credentialsReset, isTrue);
+      expect(result.alreadyVerified, isFalse);
+      expect(result.email, 'new@example.com');
+    });
+
+    test('verify omits the field when no binding is kept', () async {
+      final built = _buildAuth({});
+      final result = await built.auth.verifyEmail('tok');
+      expect(result.ok, isTrue);
+      expect(
+        sent(
+          built.requests,
+          '/v1/auth/verify-email',
+        ).containsKey('signup_binding'),
+        isFalse,
+      );
+    });
+
+    test('resend appends rather than replaces', () async {
+      final f = await flow();
+      f.resendAnswers.addAll([bind(2), bind(3)]);
+      await f.auth.resendVerification('new@example.com');
+      await f.auth.resendVerification('new@example.com');
+      final resends = f.requests
+          .where((r) => r.url.path == '/v1/auth/resend-verification')
+          .map((r) => (jsonDecode(r.body) as Map)['signup_binding'])
+          .toList();
+      expect(resends, [
+        [b1],
+        [b1, bind(2)],
+      ]);
+      await f.auth.verifyEmail('tok');
+      expect(sent(f.requests, '/v1/auth/verify-email')['signup_binding'], [
+        b1,
+        bind(2),
+        bind(3),
+      ]);
+    });
+
+    test('a malformed binding is ignored', () async {
+      final f = await flow(registerBinding: 'NOT-A-BINDING');
+      f.resendAnswers.add(bind(10).toUpperCase());
+      await f.auth.resendVerification('new@example.com');
+      await f.auth.verifyEmail('tok');
+      expect(
+        sent(
+          f.requests,
+          '/v1/auth/resend-verification',
+        ).containsKey('signup_binding'),
+        isFalse,
+      );
+      expect(
+        sent(f.requests, '/v1/auth/verify-email').containsKey('signup_binding'),
+        isFalse,
+      );
+    });
+
+    test('the list keeps the five newest', () async {
+      final f = await flow();
+      for (var n = 2; n <= 7; n++) {
+        f.resendAnswers.add(bind(n));
+        await f.auth.resendVerification('new@example.com');
+      }
+      await f.auth.verifyEmail('tok');
+      expect(sent(f.requests, '/v1/auth/verify-email')['signup_binding'], [
+        for (var n = 3; n <= 7; n++) bind(n),
+      ]);
+    });
+
+    test('a successful verify forgets the list', () async {
+      final f = await flow();
+      await f.auth.verifyEmail('tok');
+      await f.auth.verifyEmail('tok');
+      expect(
+        sent(f.requests, '/v1/auth/verify-email').containsKey('signup_binding'),
+        isFalse,
+      );
+    });
+
+    test('a failed verify keeps the list and reports the error', () async {
+      var fail = true;
+      final built = _buildAuth({
+        '/v1/auth/register': (r) => ok({'message': 'ok', 'signup_binding': b1}),
+        '/v1/auth/verify-email': (r) =>
+            fail ? http.Response('{}', 400) : ok(<String, Object?>{}),
+      });
+      await built.auth.signUp(
+        email: 'new@example.com',
+        password: 'hunter2000',
+        consent: true,
+      );
+      final bad = await built.auth.verifyEmail('bad');
+      expect(bad.ok, isFalse);
+      fail = false;
+      await built.auth.verifyEmail('tok');
+      expect(sent(built.requests, '/v1/auth/verify-email')['signup_binding'], [
+        b1,
+      ]);
+    });
+  });
+
   group('refresh — POST /v1/auth/refresh', () {
     test('sends X-API-Key on the Bearer (non-DPoP) refresh path', () async {
       final built = _buildAuth({'/v1/auth/refresh': (r) => _tokenResponse()});

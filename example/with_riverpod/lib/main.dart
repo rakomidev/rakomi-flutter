@@ -34,7 +34,8 @@ class _Bootstrap extends StatelessWidget {
     return MaterialApp(
       home: RakomiProvider(
         publishableKey: 'pk_test_demo',
-        redirectUri: 'rakomi://callback',
+        issuer: 'https://api.rakomi.com/t/tn_…',
+        redirectUri: 'com.example.rakomidemo://callback',
         child: Builder(
           builder: (BuildContext c) {
             final auth = RakomiProvider.of(c);

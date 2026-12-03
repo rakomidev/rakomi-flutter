@@ -37,6 +37,7 @@ export 'src/auth/dpop_refresh.dart'
         TokenPostResult,
         refreshWithDpop;
 export 'src/auth/dpop_session.dart' show DpopSession, DpopDowngradeInfo;
+export 'src/auth/email_verification.dart' show EmailVerificationResult;
 export 'src/auth/errors.dart'
     show
         SdkError,

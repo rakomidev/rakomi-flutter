@@ -10,8 +10,9 @@ void main() {
       MaterialApp(
         home: RakomiProvider(
           publishableKey: 'pk_test',
+          issuer: 'https://api.rakomi.com/t/tn_test',
           apiBaseUrl: 'http://localhost:3001',
-          redirectUri: 'rakomi://callback',
+          redirectUri: 'com.rakomi.test://callback',
           clientId: 'oauth_client_test',
           adapter: FakeRakomiNativeAdapter(),
           child: const Scaffold(
@@ -29,8 +30,9 @@ void main() {
       MaterialApp(
         home: RakomiProvider(
           publishableKey: 'pk_test',
+          issuer: 'https://api.rakomi.com/t/tn_test',
           apiBaseUrl: 'http://localhost:3001',
-          redirectUri: 'rakomi://callback',
+          redirectUri: 'com.rakomi.test://callback',
           clientId: 'oauth_client_test',
           adapter: FakeRakomiNativeAdapter(),
           child: const Scaffold(
@@ -51,8 +53,9 @@ void main() {
       MaterialApp(
         home: RakomiProvider(
           publishableKey: 'pk_test',
+          issuer: 'https://api.rakomi.com/t/tn_test',
           apiBaseUrl: 'http://localhost:3001',
-          redirectUri: 'rakomi://callback',
+          redirectUri: 'com.rakomi.test://callback',
           clientId: 'oauth_client_test',
           adapter: FakeRakomiNativeAdapter(),
           child: const Scaffold(
@@ -76,8 +79,9 @@ void main() {
         MaterialApp(
           home: RakomiProvider(
             publishableKey: 'pk_test',
+            issuer: 'https://api.rakomi.com/t/tn_test',
             apiBaseUrl: 'http://localhost:3001',
-            redirectUri: 'rakomi://callback',
+            redirectUri: 'com.rakomi.test://callback',
             // clientId intentionally omitted.
             adapter: FakeRakomiNativeAdapter(),
             child: const Scaffold(
@@ -102,8 +106,9 @@ void main() {
         MaterialApp(
           home: RakomiProvider(
             publishableKey: 'pk_test',
+            issuer: 'https://api.rakomi.com/t/tn_test',
             apiBaseUrl: 'http://localhost:3001',
-            redirectUri: 'rakomi://callback',
+            redirectUri: 'com.rakomi.test://callback',
             clientId: '',
             adapter: FakeRakomiNativeAdapter(),
             child: const Scaffold(

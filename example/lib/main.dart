@@ -5,19 +5,28 @@ import 'package:rakomi_flutter/rakomi_flutter.dart';
 
 /// Configuration for the demo app, read from the environment.
 class DemoConfig {
-  const DemoConfig({required this.apiBaseUrl, required this.publishableKey});
+  const DemoConfig({
+    required this.apiBaseUrl,
+    required this.publishableKey,
+    required this.issuer,
+  });
 
   final String apiBaseUrl;
   final String publishableKey;
+
+  /// The exact `iss` of your environment's tokens; there is no default.
+  final String issuer;
 }
 
-/// Reads `RAKOMI_API_BASE_URL` and `RAKOMI_PUBLISHABLE_KEY`, falling back to
-/// the public API host and a test publishable key.
+/// Reads `RAKOMI_API_BASE_URL`, `RAKOMI_PUBLISHABLE_KEY` and `RAKOMI_ISSUER`,
+/// falling back to the public API host and a test publishable key. The
+/// issuer has no fallback: an empty one makes `RakomiProvider` throw.
 DemoConfig loadDemoConfig() => DemoConfig(
   apiBaseUrl:
       Platform.environment['RAKOMI_API_BASE_URL'] ?? 'https://api.rakomi.com',
   publishableKey:
       Platform.environment['RAKOMI_PUBLISHABLE_KEY'] ?? 'pk_test_demo',
+  issuer: Platform.environment['RAKOMI_ISSUER'] ?? '',
 );
 
 /// Demo app for `rakomi_flutter`. Single screen: sign-in form + user avatar
@@ -40,7 +49,8 @@ class DemoApp extends StatelessWidget {
       home: RakomiProvider(
         publishableKey: config.publishableKey,
         apiBaseUrl: config.apiBaseUrl,
-        redirectUri: 'rakomi://callback',
+        issuer: config.issuer,
+        redirectUri: 'com.example.rakomidemo://callback',
         child: Scaffold(
           appBar: AppBar(
             title: const Text('Rakomi Flutter Demo'),
