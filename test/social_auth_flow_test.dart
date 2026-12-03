@@ -167,6 +167,41 @@ void main() {
     );
   });
 
+  group('redirect URI shape — the server registration rules', () {
+    for (final redirectUri in <String>[
+      'myapp://callback',
+      'myapp:',
+      'com.example.app://',
+      'com.example.app:/cb#x',
+    ]) {
+      test(
+        '$redirectUri throws ArgumentError before any request or browser',
+        () async {
+          final built = _buildAuth(
+            apiBaseUrl: 'https://api.example.com',
+            clientId: 'oauth_client_test',
+          );
+          await expectLater(
+            performSocialSignIn(
+              built.auth,
+              SocialProvider.google,
+              redirectUri: redirectUri,
+            ),
+            throwsA(
+              isA<ArgumentError>().having(
+                (e) => '${e.message}',
+                'message',
+                contains('Cannot be registered on an OAuth client'),
+              ),
+            ),
+          );
+          expect(built.adapter.capturedAuthorizeUrl, isNull);
+          expect(built.requests, isEmpty);
+        },
+      );
+    }
+  });
+
   group('authorization_endpoint resolution', () {
     test(
       'live discovery success — the browser is opened at the DISCOVERED endpoint',

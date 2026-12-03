@@ -12,8 +12,9 @@ void main() {
       MaterialApp(
         home: RakomiProvider(
           publishableKey: 'pk_test',
+          issuer: 'https://api.rakomi.com/t/tn_test',
           apiBaseUrl: 'http://localhost:3001',
-          redirectUri: 'rakomi://callback',
+          redirectUri: 'com.rakomi.test://callback',
           adapter: FakeRakomiNativeAdapter(),
           child: const Scaffold(body: RakomiUserAvatar()),
         ),
