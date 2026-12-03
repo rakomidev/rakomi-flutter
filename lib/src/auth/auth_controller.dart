@@ -15,6 +15,7 @@ import 'auth_event.dart';
 import 'auth_state.dart';
 import 'dpop_refresh.dart';
 import 'dpop_session.dart';
+import 'email_verification.dart';
 import 'errors.dart';
 import 'refresh_failure.dart';
 import 'social_provider.dart';
@@ -53,6 +54,7 @@ class RakomiAuth extends ChangeNotifier {
   }) : _refreshLeadtime = refreshLeadtime,
        _freshAuthWindow = freshAuthWindow,
        _dpopSession = dpopSession {
+    assertValidIssuer(issuer);
     _statesController = StreamController<AuthState>.broadcast();
     _eventsController = StreamController<AuthEvent>.broadcast();
     _statesController.add(_state);
@@ -169,6 +171,9 @@ class RakomiAuth extends ChangeNotifier {
   Map<String, String> _apiKeyHeaders([Map<String, String>? extra]) {
     return <String, String>{'X-API-Key': publishableKey, ...?extra};
   }
+
+  /// Registering-device bindings of the running sign-up flow (memory only).
+  final SignupBindings _signupBindings = SignupBindings();
 
   AuthState get authState => _state;
   Stream<AuthState> get authStateChanges => _statesController.stream;
@@ -321,6 +326,97 @@ class RakomiAuth extends ChangeNotifier {
   }) {
     _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
     return _signUpFlow(email: email, password: password, consent: consent);
+  }
+
+  /// Verify the email address with the token from the verification link.
+  ///
+  /// Sends the sign-up flow's whole binding list as `signup_binding` (omitted
+  /// when empty) and forgets it after a successful answer. Does not sign anyone
+  /// in. On failure the result carries [EmailVerificationResult.error] (also
+  /// emitted as the auth state). When [EmailVerificationResult.credentialsReset]
+  /// is true, tell the user to set a new password.
+  Future<EmailVerificationResult> verifyEmail(String token) async {
+    try {
+      final r = await _http.postJson(
+        Uri.parse('$apiBaseUrl/v1/auth/verify-email'),
+        <String, Object?>{
+          'token': token,
+          if (_signupBindings.requestValue != null)
+            'signup_binding': _signupBindings.requestValue,
+        },
+        headers: _apiKeyHeaders(),
+      );
+      _captureClockSkew(r);
+      if (r.statusCode < 200 || r.statusCode >= 300) {
+        final state = _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.signInFailed,
+            reason: SdkErrorReason.network,
+          ),
+        );
+        return EmailVerificationResult(error: state.error);
+      }
+      Map<String, Object?> body = const <String, Object?>{};
+      try {
+        body = decodeJsonBody(r);
+      } catch (_) {}
+      _signupBindings.clear();
+      final email = body['email'];
+      return EmailVerificationResult(
+        email: email is String ? email : null,
+        alreadyVerified: body['already_verified'] == true,
+        credentialsReset: body['credentials_reset'] == true,
+      );
+    } catch (e) {
+      final state = _emitErrorState(
+        SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: '$e',
+        ),
+      );
+      return EmailVerificationResult(error: state.error);
+    }
+  }
+
+  /// Ask for a new verification link. Sends the binding list kept since
+  /// [signUp] and APPENDS the binding the answer carries (never replaces: a
+  /// decoy cannot be told from a real one, and a resend that mailed no link
+  /// must not lose the binding of the earlier, still valid link). Keeps the
+  /// five newest. Returns the auth state (an error state on failure).
+  Future<AuthState> resendVerification(String email) async {
+    try {
+      final r = await _http.postJson(
+        Uri.parse('$apiBaseUrl/v1/auth/resend-verification'),
+        <String, Object?>{
+          'email': email,
+          if (_signupBindings.requestValue != null)
+            'signup_binding': _signupBindings.requestValue,
+        },
+        headers: _apiKeyHeaders(),
+      );
+      _captureClockSkew(r);
+      if (r.statusCode < 200 || r.statusCode >= 300) {
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.networkError,
+            reason: SdkErrorReason.network,
+          ),
+        );
+      }
+      try {
+        _signupBindings.append(decodeJsonBody(r)['signup_binding']);
+      } catch (_) {}
+      return _state;
+    } catch (e) {
+      return _emitErrorState(
+        SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: '$e',
+        ),
+      );
+    }
   }
 
   /// End the session on the server (best effort, never awaited by the local
@@ -1094,6 +1190,11 @@ class RakomiAuth extends ChangeNotifier {
         );
       }
       final body = decodeJsonBody(r);
+      // A new registration starts a new flow: the list starts with this
+      // answer's binding.
+      _signupBindings
+        ..clear()
+        ..append(body['signup_binding']);
       // `/v1/auth/register` answers `{message, next_step?}` with NO tokens —
       // the address has to be verified first. A tenant that skips
       // verification could in principle return tokens directly, so still

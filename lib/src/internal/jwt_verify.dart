@@ -31,21 +31,9 @@ import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart' as djw;
 
 const int _maxClockSkewMs = 5 * 60 * 1000;
 
-/// Default expected `iss`/`aud` when a caller derives neither from its own
-/// configuration.
-///
-/// A tenant that has bound its own custom domain as its issuer host is issued
-/// tokens whose `iss` is that host (optionally path-suffixed for a non-default
-/// environment), not a shared platform constant — a platform-hosted tenant's
-/// `iss` is, by construction, the same frozen constant it always was, never a
-/// special-cased branch (see [deriveDefaultIssuer]). `aud`, in contrast, stays
-/// the FROZEN platform identity regardless of host — Rakomi user-flow
-/// (control-plane) access tokens always name the platform itself as the
-/// resource server, confirmed server-side, so `aud` never varies with the
-/// deployment host. Mirrors `@rakomi/react-native`'s
-/// `RAKOMI_PLATFORM_ISSUER_DEFAULT`/`RAKOMI_PLATFORM_AUDIENCE_DEFAULT`
-/// (`packages/react-native/src/internal/token-runtime.ts`).
-const String kRakomiPlatformIssuerDefault = 'https://api.rakomi.com';
+/// Default expected `aud`. Rakomi user-flow access tokens always name the
+/// platform as the resource server, whichever issuer signed them, so `aud`
+/// does not vary with the configured issuer.
 const String kRakomiPlatformAudienceDefault = 'https://api.rakomi.com';
 
 /// Normalizes a single trailing slash away so `https://host/env` and
@@ -56,75 +44,31 @@ const String kRakomiPlatformAudienceDefault = 'https://api.rakomi.com';
 String stripTrailingSlash(String value) =>
     value.endsWith('/') ? value.substring(0, value.length - 1) : value;
 
-/// True iff [host] is a PLATFORM host — the server's own JWT issuer identity
-/// is FROZEN to [kRakomiPlatformIssuerDefault] in every environment (dev,
-/// staging, prod alike), so any base URL resolving to one of these hosts
-/// MUST expect the frozen constant, never a value derived from the host
-/// itself.
-///
-/// - `rakomi.com` or any subdomain of it (`api.rakomi.com`,
-///   `accounts.rakomi.com`, an environment-qualified `api.` subdomain, …) —
-///   matched on a DNS LABEL boundary
-///   (`host == 'rakomi.com' || host.endsWith('.rakomi.com')`), NEVER by
-///   substring: `evilrakomi.com` and `rakomi.com.evil.net` must both be
-///   REJECTED as platform hosts (see the should-FAIL tests).
-/// - `localhost` / `127.0.0.1` / `::1` — the local dev API also mints under
-///   the same frozen issuer identity.
-///
-/// [host] is compared lowercase — defensive, since `Uri.host` already
-/// lowercases, but this function must not assume that stays true forever.
-bool _isPlatformHost(String host) {
-  final h = host.toLowerCase();
-  if (h == 'localhost' || h == '127.0.0.1' || h == '::1') return true;
-  return h == 'rakomi.com' || h.endsWith('.rakomi.com');
-}
-
-/// Derive the default expected `iss` for offline verification from
-/// `apiBaseUrl` — the value `RakomiProvider(apiBaseUrl: ...)` was configured
-/// with.
-///
-/// **A PLATFORM host** ([_isPlatformHost]) always expects
-/// [kRakomiPlatformIssuerDefault] — the server's `JWT_ISSUER` is frozen there
-/// regardless of which platform host the app happens to be pointed at, so
-/// deriving the expectation from the host itself would reject every real
-/// token a staging/dev deployment mints.
-///
-/// **Any other host** (a tenant's bound custom domain) expects [baseUrl]
-/// itself, normalized by [stripTrailingSlash] — that domain IS the issuer
-/// identity end-to-end (RFC 8414 §3.3): a token whose `iss` does not equal
-/// this SDK instance's own `baseUrl` belongs to a different tenant or
-/// environment and MUST be rejected, never silently accepted because it
-/// happens to verify against a shared JWKS.
-///
-/// Falls back to [kRakomiPlatformIssuerDefault] when [baseUrl] is absent,
-/// empty, or not a valid absolute URL — construction never throws on a
-/// malformed config. `RakomiProvider._bootstrap` already defaults `baseUrl`
-/// to the platform constant before calling this, so the byte-identical
-/// frozen constant is what a platform-hosted tenant gets either way.
-/// Mirrors `@rakomi/react-native`'s `deriveDefaultIssuer`
-/// (`packages/react-native/src/internal/token-runtime.ts`).
-String deriveDefaultIssuer(String? baseUrl) {
-  if (baseUrl == null || baseUrl.isEmpty) {
-    return kRakomiPlatformIssuerDefault;
-  }
+/// Throws [ArgumentError] unless [issuer] is the exact `iss` of the
+/// environment whose tokens the app receives: a non-blank, absolute `https`
+/// URL (plain `http` only on a loopback host), with no query or fragment.
+/// There is no default issuer — the value is never derived from a base URL.
+void assertValidIssuer(String issuer) {
+  void bad(String why) =>
+      throw ArgumentError.value(issuer, 'issuer', 'MUST be $why');
+  if (issuer.trim().isEmpty) bad('a non-empty absolute https:// URL');
+  if (issuer != issuer.trim()) bad('free of surrounding whitespace');
+  final Uri uri;
   try {
-    final uri = Uri.parse(baseUrl);
-    if (!uri.hasScheme || !uri.hasAuthority) {
-      return kRakomiPlatformIssuerDefault;
-    }
-    if (_isPlatformHost(uri.host)) {
-      return kRakomiPlatformIssuerDefault;
-    }
-    // `Uri.origin` throws `StateError` for a non-http(s) scheme or an empty
-    // host — both already excluded by `hasAuthority`/`hasScheme` above for
-    // every input this SDK accepts, but the catch stays broad (not
-    // `on FormatException`) so an unanticipated `Uri` edge case degrades to
-    // the frozen constant rather than a thrown exception reaching the
-    // widget constructor.
-    return stripTrailingSlash('${uri.origin}${uri.path}');
-  } catch (_) {
-    return kRakomiPlatformIssuerDefault;
+    uri = Uri.parse(issuer);
+  } on FormatException {
+    bad('a valid absolute https:// URL');
+    return;
   }
+  if (!uri.hasScheme || !uri.hasAuthority || uri.host.isEmpty) {
+    bad('an absolute https:// URL');
+  }
+  if (uri.hasQuery || uri.hasFragment) bad('free of a query or fragment');
+  final host = uri.host.toLowerCase();
+  final loopback = host == 'localhost' || host == '127.0.0.1' || host == '::1';
+  if (uri.scheme == 'https') return;
+  if (uri.scheme == 'http' && loopback) return;
+  bad('https:// (http:// only on a loopback host)');
 }
 
 /// The JWS algorithms a Rakomi-issued token may be signed with.

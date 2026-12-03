@@ -8,7 +8,7 @@ import '../auth/auth_event.dart';
 import '../internal/issuer_jwks.dart' show discoveryOriginFor;
 import '../internal/jwks_cache.dart';
 import '../internal/jwt_verify.dart'
-    show deriveDefaultIssuer, kRakomiPlatformAudienceDefault;
+    show assertValidIssuer, kRakomiPlatformAudienceDefault;
 import '../internal/storage_keys.dart';
 import '../native/adapter.dart';
 import '../native/default_adapter.dart';
@@ -27,6 +27,8 @@ import '../oauth/pkce.dart' show constantTimeStringEquals, randomOneTimeId;
 /// **Constructor assertions**:
 /// - `apiBaseUrl` MUST start with `https://` OR match the dev-loopback regex
 ///   (`http://(localhost|127\.|10\.)`).
+/// - `issuer` MUST be an absolute `https://` URL (loopback `http://` allowed);
+///   blank or malformed values throw `ArgumentError` — there is no default.
 /// - `redirectUri` scheme is platform-conditional (see `oauth/social_auth.dart`).
 class RakomiProvider extends StatefulWidget {
   RakomiProvider({
@@ -35,7 +37,7 @@ class RakomiProvider extends StatefulWidget {
     required this.redirectUri,
     required this.child,
     this.apiBaseUrl,
-    this.issuer,
+    required this.issuer,
     this.audience,
     this.tenantId,
     this.clientId,
@@ -47,6 +49,7 @@ class RakomiProvider extends StatefulWidget {
     this.biometricPromptReason = kDefaultBiometricPromptReason,
     this.certificateFingerprints,
   }) {
+    assertValidIssuer(issuer);
     final base = apiBaseUrl ?? 'https://api.rakomi.com';
     if (!_validBaseUrl(base)) {
       throw ArgumentError.value(
@@ -71,7 +74,13 @@ class RakomiProvider extends StatefulWidget {
   final String publishableKey;
   final String redirectUri;
   final String? apiBaseUrl;
-  final String? issuer;
+
+  /// The exact `iss` of the environment whose tokens this app receives, for
+  /// example `https://api.rakomi.com/t/tn_…` (or the custom domain bound to
+  /// that environment). Required: there is no default and it is never
+  /// derived from [apiBaseUrl]. Signing keys come from the discovery
+  /// document of this issuer, and a token whose `iss` differs is rejected.
+  final String issuer;
   final String? audience;
   final String? tenantId;
 
@@ -173,18 +182,7 @@ class _RakomiProviderState extends State<RakomiProvider> {
   Future<void> _bootstrap() async {
     final tenantId = widget.tenantId ?? widget.publishableKey;
     final base = widget.apiBaseUrl ?? 'https://api.rakomi.com';
-    // Default expected `iss` is DERIVED from `apiBaseUrl`, not unconditionally
-    // hardcoded to the platform constant: a tenant that has bound its own custom
-    // domain as its issuer host is issued tokens whose `iss` is that host (RFC 8414
-    // §3.3) — a custom domain is NOT routing-only. A PLATFORM host (`rakomi.com` /
-    // any subdomain of it, or a local-dev host), by contrast, always expects the
-    // frozen platform constant regardless of which platform host `apiBaseUrl` names —
-    // the server's own `JWT_ISSUER` is frozen there in every environment, so deriving
-    // the expectation from the host itself would reject every real token a
-    // staging/dev deployment mints. See `deriveDefaultIssuer`'s doc comment for the
-    // exact host classification. Mirrors `@rakomi/react-native`'s
-    // `deriveDefaultIssuer` (`packages/react-native/src/internal/token-runtime.ts`).
-    final issuer = widget.issuer ?? deriveDefaultIssuer(base);
+    final issuer = widget.issuer;
     // default audience is the frozen platform
     // constant `https://api.rakomi.com` (= kRakomiPlatformAudienceDefault), independent
     // of `publishableKey` / `apiBaseUrl` — Rakomi user-flow access tokens never vary

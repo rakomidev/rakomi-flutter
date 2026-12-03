@@ -2,7 +2,33 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
-## 0.2 → next release
+## 0.2 → 0.3
+
+Update the dependency to `rakomi_flutter: 0.3.0` (exact pin on the 0.x line).
+
+### `RakomiProvider` takes a required `issuer`
+
+`issuer` is the exact `iss` of the environment whose tokens your app receives. It no longer has a
+default and is never derived from `apiBaseUrl`: the old default for a `rakomi.com` host was the
+platform issuer, which is not the issuer of your environment. Signing keys come from the discovery
+document of the issuer you name, and a token with any other `iss` is rejected.
+
+```dart
+// 0.2
+RakomiProvider(publishableKey: 'pk_live_…', redirectUri: 'com.example.myapp://callback', child: app);
+
+// next: the issuer of your environment (or its bound custom domain)
+RakomiProvider(
+  publishableKey: 'pk_live_…',
+  issuer: 'https://api.rakomi.com/t/tn_…',
+  redirectUri: 'com.example.myapp://callback',
+  child: app,
+);
+```
+
+A blank, non-absolute or non-`https://` issuer (loopback `http://` excepted) throws `ArgumentError`
+at construction. `RakomiAuth` applies the same check to the issuer it is built with. The issuer of an
+environment is the `issuer` field of its `/.well-known/openid-configuration`.
 
 ### `completeSignIn` takes a required `oauthClientId`
 

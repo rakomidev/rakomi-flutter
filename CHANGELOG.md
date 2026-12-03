@@ -27,42 +27,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.2 → 0.3 upgrade steps.
 
 ### Changed
 
-- **Breaking: a browser sign-in session refreshes at `/oauth/token`.** The API no longer refreshes a
-  session issued to an OAuth client at `/v1/auth/refresh`, so the SDK records which client made the
-  session (stored with the refresh token, kept across launches, cleared on sign-out) and refreshes it
-  with `grant_type=refresh_token` and that `client_id` (a DPoP proof, when bound, names
-  `/oauth/token`). Password, magic link, OTP and MFA sessions keep `/v1/auth/refresh`. A browser
-  session stored by an earlier version has no client recorded and is refused at its next refresh: the
-  user signs in again once.
-- **Breaking: `RakomiAuth.completeSignIn(body, oauthClientId: ...)`** takes a required named
-  `oauthClientId`: the `client_id` the tokens were issued to at `/oauth/token`, or `null` for tokens
-  from a `/v1/auth/*` endpoint.
-- **`signOut()` of a browser sign-in session revokes its refresh token at `/oauth/revoke`** (RFC 7009,
-  with its `client_id`), so the server session ends even when no access token is held. A first-party
-  session still calls `/v1/auth/logout` with its access token, now as `DPoP` with a proof when the
-  session is DPoP-bound.
-- **A refresh answered with a `5xx` other than `503` and `521`–`523` is retried once, immediately.**
-  The server may have rotated the refresh token before it failed; it hands the rotation back only to an
-  identical retry (same device, same DPoP key) within 10 seconds. The SDK now sends that retry at once —
-  with a fresh proof from the same key on a DPoP-bound session — when the first answer arrived within
-  8 seconds. If the retry is neither a success nor a definitive rejection, the outcome is unknown: the
-  SDK ends the session locally (`AuthStateUnauthenticated`, `SdkErrorCode.refreshFailed` with
-  `httpStatus` and `errorMessage: 'refresh_outcome_unknown'`) and the user signs in again. Before, the
-  failure was transient and the stored token was presented again later; if the server had rotated it,
-  that later use was a reuse, which revokes every session of the user. A `503`, `521`–`523`, `429` or
-  `408` is unchanged: transient, the session kept.
-- **A refresh that gets no response (a transport failure) gets the same one immediate retry.** The
-  answer can be lost after the server rotated the token, so a transport failure is no longer transient
-  on its own: the SDK retries once at once (fresh proof, same DPoP key); a success continues, a
-  definitive rejection signs out, and anything else ends the session with
-  `errorMessage: 'refresh_outcome_unknown'` and no `httpStatus`. Before, the session was kept and the
-  stored token was presented again later.
+- **Breaking:** `RakomiProvider(issuer:)` is required. There is no default issuer any more, and it is no longer
+  derived from `apiBaseUrl`. Name the exact `iss` of the environment whose tokens your app receives, for example
+  `https://api.rakomi.com/t/tn_…`. See `MIGRATION.md`.
+- **Breaking:** a blank, non-absolute or non-`https://` issuer (loopback `http://` excepted) throws `ArgumentError`
+  when `RakomiProvider` or `RakomiAuth` is constructed.
 
-## [0.2.0] - 2026-10-06
+### Security
+
+- Token verification no longer falls back to the platform issuer for an app pointed at a `rakomi.com` or local host,
+  so a token issued for the platform or for another environment is not accepted as one of your environment's.
+
+### Added
+
+- `RakomiAuth.verifyEmail(token)` and `resendVerification(email)`, with the registering-device binding
+  (PEER-01): `signUp` keeps the `signup_binding` it is answered, a resend appends the one it is answered
+  (the five newest are kept, malformed values ignored, memory only), and `verifyEmail` sends the list as
+  `signup_binding: [...]`, forgets it after a successful answer and reports `alreadyVerified`,
+  `credentialsReset` (tell the user to set a new password) and `email` in `EmailVerificationResult`.
+
+### Fixed
+
+- `performSocialSignIn` (and the sign-in widgets) throw an `ArgumentError` naming the reason for a
+  `redirectUri` the server would not register, before any request or browser: the scheme must be a
+  reverse-DNS name (RFC 8252 §7.1, e.g. `com.example.app://callback`), never a bare scheme such as
+  `myapp://`, nor one in an operating-system or browser vendor's namespace (`microsoft.windows.camera:`,
+  `com.apple.…`, `ms-…`, `x-apple…`, case-insensitive), and the URI needs a host or a path and carries
+  no fragment and no `*`; on the web,
+  `https`, or `http` on a loopback host. Before, such a URI reached the hosted login, which refused it.
+  The server never registers such a URI, so no working configuration changes.
+- `RakomiSignInButton` and `RakomiSignInForm` with no `RakomiProvider` above them no longer fall back to
+  `rakomi://callback` (a URI the server never registers): the button renders nothing and the form starts no
+  social sign-in, as with a missing `clientId`.
+
+## [0.2.0] - 2026-11-22
 
 This release contains breaking changes; see `MIGRATION.md` for the 0.1 → 0.2 upgrade steps.
 
@@ -166,6 +172,37 @@ API version: /v1
   is now a local variable, never trusted from the wire.
 
 ### Changed
+
+- **Breaking: a browser sign-in session refreshes at `/oauth/token`.** The API no longer refreshes a
+  session issued to an OAuth client at `/v1/auth/refresh`, so the SDK records which client made the
+  session (stored with the refresh token, kept across launches, cleared on sign-out) and refreshes it
+  with `grant_type=refresh_token` and that `client_id` (a DPoP proof, when bound, names
+  `/oauth/token`). Password, magic link, OTP and MFA sessions keep `/v1/auth/refresh`. A browser
+  session stored by an earlier version has no client recorded and is refused at its next refresh: the
+  user signs in again once.
+- **Breaking: `RakomiAuth.completeSignIn(body, oauthClientId: ...)`** takes a required named
+  `oauthClientId`: the `client_id` the tokens were issued to at `/oauth/token`, or `null` for tokens
+  from a `/v1/auth/*` endpoint.
+- **`signOut()` of a browser sign-in session revokes its refresh token at `/oauth/revoke`** (RFC 7009,
+  with its `client_id`), so the server session ends even when no access token is held. A first-party
+  session still calls `/v1/auth/logout` with its access token, now as `DPoP` with a proof when the
+  session is DPoP-bound.
+- **A refresh answered with a `5xx` other than `503` and `521`–`523` is retried once, immediately.**
+  The server may have rotated the refresh token before it failed; it hands the rotation back only to an
+  identical retry (same device, same DPoP key) within 10 seconds. The SDK now sends that retry at once —
+  with a fresh proof from the same key on a DPoP-bound session — when the first answer arrived within
+  8 seconds. If the retry is neither a success nor a definitive rejection, the outcome is unknown: the
+  SDK ends the session locally (`AuthStateUnauthenticated`, `SdkErrorCode.refreshFailed` with
+  `httpStatus` and `errorMessage: 'refresh_outcome_unknown'`) and the user signs in again. Before, the
+  failure was transient and the stored token was presented again later; if the server had rotated it,
+  that later use was a reuse, which revokes every session of the user. A `503`, `521`–`523`, `429` or
+  `408` is unchanged: transient, the session kept.
+- **A refresh that gets no response (a transport failure) gets the same one immediate retry.** The
+  answer can be lost after the server rotated the token, so a transport failure is no longer transient
+  on its own: the SDK retries once at once (fresh proof, same DPoP key); a success continues, a
+  definitive rejection signs out, and anything else ends the session with
+  `errorMessage: 'refresh_outcome_unknown'` and no `httpStatus`. Before, the session was kept and the
+  stored token was presented again later.
 
 - **Breaking: signing keys are read from the expected issuer's own `jwks_uri`.**
   Unless `jwksUrl` is set, `RakomiProvider` resolves the issuer's discovery
