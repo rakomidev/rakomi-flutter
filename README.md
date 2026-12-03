@@ -91,9 +91,11 @@ nothing else. No cookies, no CSRF defense needed at the SDK layer.
 
 On Android, custom URL schemes are first-come-first-serve at the OS level —
 a malicious sibling app can register the same scheme and intercept the OAuth
-callback. The recommended remediation is **Universal Links** (Android App
-Links). This SDK currently supports custom schemes only; Universal Links
-support is planned.
+callback. The recommended remediation is a claimed `https` redirect URI
+(Android App Links, iOS 17.4+ `ASWebAuthenticationSession` https callbacks with
+an `apple-app-site-association` `webcredentials` entry), which this SDK accepts;
+the server then also reuses the user's stored consent instead of showing the
+consent screen at every sign-in.
 
 The scheme must be a reverse-DNS name (RFC 8252 §7.1), ideally your
 application ID, such as `com.example.myapp://callback` or

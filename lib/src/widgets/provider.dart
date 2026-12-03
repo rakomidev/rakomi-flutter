@@ -41,6 +41,7 @@ class RakomiProvider extends StatefulWidget {
     this.audience,
     this.tenantId,
     this.clientId,
+    this.preferEphemeralBrowserSession = true,
     this.adapter,
     this.jwksUrl,
     this.refreshLeadtime = kDefaultRefreshLeadtime,
@@ -91,6 +92,16 @@ class RakomiProvider extends StatefulWidget {
   /// `RakomiSignInButton` then render no provider buttons at all, rather
   /// than a button that opens a browser session which can never complete.
   final String? clientId;
+
+  /// Whether the sign-in browser runs as an ephemeral session
+  /// (`preferEphemeral` of `flutter_web_auth_2`: an ephemeral
+  /// `ASWebAuthenticationSession` on iOS/macOS, an ephemeral Custom/Auth Tab on
+  /// Android where the browser supports it). Defaults to `true`, like
+  /// `browserPreferEphemeralSession` of the React Native SDK and
+  /// `prefersEphemeralWebBrowserSession` of the Swift SDK: no cookies shared
+  /// with the system browser and no iOS "wants to use … to sign in" prompt,
+  /// but the hosted login does not remember the user between sign-ins.
+  final bool preferEphemeralBrowserSession;
   final RakomiNativeAdapter? adapter;
 
   /// Override where signing keys are read from. Default: the `jwks_uri`
@@ -222,6 +233,7 @@ class _RakomiProviderState extends State<RakomiProvider> {
       issuer: issuer,
       audience: audience,
       clientId: widget.clientId,
+      preferEphemeralBrowserSession: widget.preferEphemeralBrowserSession,
       adapter: adapter,
       jwksCache: jwksCache,
       refreshLeadtime: widget.refreshLeadtime,

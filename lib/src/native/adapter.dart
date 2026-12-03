@@ -70,10 +70,26 @@ abstract class RakomiNativeAdapter {
 
   // --- System browser (RFC 8252) --- //
 
-  /// Open the system browser at [url] and await the OAuth callback whose
-  /// scheme matches [callbackScheme]. Throws on cancel — maps to
+  /// Open the system browser at [url] and await the redirect to
+  /// [callbackUri]: a claimed `https` URI (RFC 8252 §7.2; App Links on
+  /// Android, an `https` callback of `ASWebAuthenticationSession` on iOS
+  /// 17.4+/macOS 14.4+) is matched on its host and path, any other on its
+  /// private-use scheme (RFC 8252 §7.1). [preferEphemeral] runs it as an
+  /// ephemeral browser session (no shared cookies). Throws on cancel — maps to
   /// `SdkErrorReason.oauthUserCancelled` at the call-site.
-  Future<String> launchSystemBrowser(Uri url, {required String callbackScheme});
+  Future<String> launchSystemBrowser(
+    Uri url, {
+    required Uri callbackUri,
+    required bool preferEphemeral,
+  });
+
+  /// Whether [launchSystemBrowser] can return a claimed `https` callback on
+  /// this device. `false` on iOS before 17.4 and macOS before 14.4 (no
+  /// `https` callback for `ASWebAuthenticationSession`): sign-in with an
+  /// `https` `redirectUri` then fails closed with
+  /// `redirect_uri_https_unsupported_os` before the browser opens, instead
+  /// of a sheet that never returns.
+  bool get supportsHttpsCallback;
 
   // --- Deep-link callback ingest --- //
 

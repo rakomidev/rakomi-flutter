@@ -10,11 +10,16 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     this.biometricResult = const BiometricSuccess(),
     this.systemBrowserResult,
     this.connectivityInitial = true,
+    this.httpsCallback = true,
   });
 
   BiometricResult biometricResult;
   String? systemBrowserResult;
   bool connectivityInitial;
+
+  /// What [supportsHttpsCallback] answers (`false` = iOS before 17.4 or
+  /// macOS before 14.4).
+  bool httpsCallback;
 
   final Map<String, String> _secure = <String, String>{};
   final Map<String, String> _marker = <String, String>{};
@@ -64,12 +69,16 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   @override
   Future<String> launchSystemBrowser(
     Uri url, {
-    required String callbackScheme,
+    required Uri callbackUri,
+    required bool preferEphemeral,
   }) async {
     final r = systemBrowserResult;
     if (r == null) throw Exception('CANCELED');
     return r;
   }
+
+  @override
+  bool get supportsHttpsCallback => httpsCallback;
 
   @override
   Stream<Uri> get deepLinkStream => _deepLink.stream;

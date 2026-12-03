@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 
 import '../auth/auth_controller.dart';
@@ -49,6 +49,16 @@ extension RakomiOAuthFlow on RakomiAuth {
     final id = clientId;
     if (id == null || id.isEmpty) {
       return _failClosed('oauth_client_id_missing');
+    }
+    // A claimed `https` redirect needs an `https` callback of the system
+    // browser (iOS 17.4, macOS 14.4); before it the sheet never intercepts the
+    // redirect and sign-in would never return. Same refusal as the Swift SDK.
+    if (Uri.tryParse(redirectUri)?.scheme.toLowerCase() == 'https' &&
+        !adapter.supportsHttpsCallback) {
+      return _failClosed(
+        'redirect_uri_https_unsupported_os',
+        reason: SdkErrorReason.oauthRedirectMismatch,
+      );
     }
 
     emitAppState(
@@ -99,10 +109,10 @@ extension RakomiOAuthFlow on RakomiAuth {
 
     final String callbackUrl;
     try {
-      final scheme = Uri.parse(redirectUri).scheme;
       callbackUrl = await adapter.launchSystemBrowser(
         authorizeUrl,
-        callbackScheme: scheme,
+        callbackUri: Uri.parse(redirectUri),
+        preferEphemeral: preferEphemeralBrowserSession,
       );
     } on Exception catch (e) {
       final msg = '$e';
@@ -141,11 +151,14 @@ extension RakomiOAuthFlow on RakomiAuth {
 
   /// Fail closed: no browser opened, no network call made. Typed, emitted,
   /// audited — never a thrown exception (`errors.dart`'s own contract).
-  AuthState _failClosed(String errorMessage) {
+  AuthState _failClosed(
+    String errorMessage, {
+    SdkErrorReason reason = SdkErrorReason.unknown,
+  }) {
     final state = AuthStateError(
       SdkError(
         code: SdkErrorCode.invalidConfig,
-        reason: SdkErrorReason.unknown,
+        reason: reason,
         errorMessage: errorMessage,
       ),
     );
@@ -329,33 +342,9 @@ Future<AuthState> performSocialSignIn(
   SocialProvider provider, {
   required String redirectUri,
 }) async {
-  // Platform-conditional scheme guard.
-  // - Mobile (iOS/Android): scheme MUST be a custom URL scheme; reject
-  //   http/https/javascript/data/file/vbscript/about.
-  // - Web: https:// is permitted (popup `postMessage` flow).
-  // - All platforms: javascript/data/file/vbscript/about always rejected.
-  // - All platforms: the server's registration shape (redirectUriShapeError).
-  final uri = Uri.tryParse(redirectUri);
-  if (uri == null) {
-    throw ArgumentError.value(redirectUri, 'redirectUri', 'Not a valid URI');
-  }
-  final scheme = uri.scheme.toLowerCase();
-  const banned = <String>{'javascript', 'data', 'file', 'vbscript', 'about'};
-  if (banned.contains(scheme)) {
-    throw ArgumentError.value(
-      redirectUri,
-      'redirectUri',
-      'Banned scheme: $scheme',
-    );
-  }
-  if (!kIsWeb) {
-    if (scheme == 'http' || scheme == 'https') {
-      throw ArgumentError.value(
-        redirectUri,
-        'redirectUri',
-        'On mobile/desktop, redirectUri MUST be a custom URL scheme — got $scheme',
-      );
-    }
+  final nativeError = nativeRedirectUriError(redirectUri, isWeb: kIsWeb);
+  if (nativeError != null) {
+    throw ArgumentError.value(redirectUri, 'redirectUri', nativeError);
   }
   // The shape the server requires to register the URI on the client: a
   // reverse-DNS private-use scheme (RFC 8252 §7.1) with a host or a path,
@@ -369,4 +358,49 @@ Future<AuthState> performSocialSignIn(
     );
   }
   return auth.signInWithProviderImpl(provider, redirectUri: redirectUri);
+}
+
+/// Platform-conditional redirect URI guard, applied before the server's
+/// registration shape (`redirectUriShapeError`). `null` when [redirectUri]
+/// is acceptable.
+///
+/// - All platforms: javascript/data/file/vbscript/about are refused.
+/// - Mobile/desktop: a claimed `https` URI (RFC 8252 §7.2; App Links on
+///   Android, Universal Links on iOS 17.4+) on a host that is not loopback
+///   or `localhost` and without user information, or a private-use scheme.
+///   Plain `http` is refused: a native app never receives it.
+/// - Web: `http`/`https` are left to the registration shape (popup flow).
+@visibleForTesting
+String? nativeRedirectUriError(String redirectUri, {required bool isWeb}) {
+  final uri = Uri.tryParse(redirectUri);
+  if (uri == null || uri.scheme.isEmpty) return 'Not a valid URI';
+  final scheme = uri.scheme.toLowerCase();
+  const banned = <String>{'javascript', 'data', 'file', 'vbscript', 'about'};
+  if (banned.contains(scheme)) return 'Banned scheme: $scheme';
+  if (isWeb) return null;
+  if (scheme == 'http') {
+    return 'On mobile/desktop, redirectUri MUST be a claimed https URI or a '
+        'private-use scheme — got http';
+  }
+  if (scheme == 'https') {
+    if (uri.userInfo.isNotEmpty) {
+      return 'A claimed https redirectUri carries no user information';
+    }
+    if (uri.host.isEmpty || _isLoopbackHost(uri.host)) {
+      return 'A claimed https redirectUri needs a domain the app owns, not '
+          'a loopback host';
+    }
+  }
+  return null;
+}
+
+bool _isLoopbackHost(String host) {
+  var h = host.toLowerCase();
+  if (h.endsWith('.')) h = h.substring(0, h.length - 1);
+  if (h == 'localhost' || h.endsWith('.localhost')) return true;
+  if (h == '::1' || h == '[::1]') return true;
+  final octets = h.split('.');
+  return octets.length == 4 &&
+      octets.first == '127' &&
+      octets.every((o) => int.tryParse(o) != null);
 }
