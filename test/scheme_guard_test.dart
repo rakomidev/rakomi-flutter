@@ -46,9 +46,9 @@ void main() {
     );
     test('rejects about: scheme', () async => expectThrows('about:blank'));
 
-    test('accepts custom scheme on mobile', () {
-      final u = Uri.parse('myapp://callback');
-      expect(u.scheme, equals('myapp'));
+    test('accepts a reverse-DNS custom scheme on mobile', () {
+      final u = Uri.parse('com.example.myapp://callback');
+      expect(u.scheme, equals('com.example.myapp'));
     });
   });
 }
