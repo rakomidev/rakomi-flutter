@@ -254,6 +254,46 @@ void main() {
       h.auth.dispose();
     });
 
+    // A 401 rejecting the publishable key says the app is misconfigured, not
+    // that the session is over: the session is kept, the error is invalidConfig.
+    for (final code in <String>[
+      'auth/missing_api_key',
+      'auth/invalid_api_key',
+      'auth/api_key_disabled',
+      'auth/api_key_expired',
+    ]) {
+      test('401 $code keeps the session and is invalidConfig', () async {
+        final h = await _build([
+          () => _json(401, <String, Object?>{'code': code, 'status': 401}),
+        ]);
+        await h.auth.hydrate();
+        expect(_errorOf(h.auth.authState).code, SdkErrorCode.invalidConfig);
+        expect(await h.storedRefreshToken(), _kStoredRefresh);
+        h.auth.dispose();
+      });
+    }
+
+    test(
+      '403 auth/api_key_over_plan_limit reaches the app as invalidConfig with '
+      'its status and the server code; the session is kept, nothing retried',
+      () async {
+        final h = await _build([
+          () => _json(403, <String, Object?>{
+            'code': 'auth/api_key_over_plan_limit',
+            'status': 403,
+          }),
+        ]);
+        await h.auth.hydrate();
+        final err = _errorOf(h.auth.authState);
+        expect(err.code, SdkErrorCode.invalidConfig);
+        expect(err.httpStatus, 403);
+        expect(err.errorMessage, 'api_key_over_plan_limit');
+        expect(h.refreshCalls, hasLength(1));
+        expect(await h.storedRefreshToken(), _kStoredRefresh);
+        h.auth.dispose();
+      },
+    );
+
     // A 2xx means the server consumed the presented refresh token. Re-sending
     // it would be a reuse, which revokes every session of the user; an
     // unreadable success therefore ends the session locally, with no re-send.
@@ -334,6 +374,22 @@ void main() {
         expect(await h.storedRefreshToken(), isNull);
         expect(h.auth.authState, isA<AuthStateUnauthenticated>());
         expect(h.refreshCalls, hasLength(1));
+        h.auth.dispose();
+      },
+    );
+
+    test(
+      '401 auth/invalid_api_key on a bound session keeps the session and the '
+      'binding',
+      () async {
+        final session = await _boundSession();
+        final h = await _build([
+          () => _json(401, <String, Object?>{'code': 'auth/invalid_api_key'}),
+        ], dpopSession: session);
+        await h.auth.refreshTokens();
+        expect(await h.storedRefreshToken(), _kStoredRefresh);
+        expect(session.isBound, isTrue);
+        expect(h.auth.authState, isNot(isA<AuthStateUnauthenticated>()));
         h.auth.dispose();
       },
     );
