@@ -62,6 +62,7 @@ class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
   Uri? capturedCallbackUri;
   bool? capturedPreferEphemeral;
   String? forcedCallbackQuery;
+  String? forcedCallbackBase;
   Object? forcedLaunchError;
 
   @override
@@ -76,7 +77,7 @@ class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
     if (forcedLaunchError != null) throw forcedLaunchError!;
     final state = url.queryParameters['state']!;
     final query = forcedCallbackQuery ?? 'code=auth_code_xyz&state=$state';
-    return '$callbackUri?$query';
+    return '${forcedCallbackBase ?? callbackUri}?$query';
   }
 }
 
@@ -318,8 +319,47 @@ void main() {
         expect(params['code_challenge'], isNotEmpty);
         expect(params['state'], isNotEmpty);
         expect(params['provider'], 'github');
+        // `openid` brings the ID token a later RP-initiated logout needs.
+        expect(params['scope'], 'openid profile email');
       },
     );
+  });
+
+  group('the callback must be the redirect URI the flow sent', () {
+    for (final base in <String>[
+      'com.example.app:/elsewhere',
+      'com.example.app://evil/callback',
+      'https://app.example.com/oauth/other',
+    ]) {
+      test('a callback at $base is refused before the code exchange', () async {
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        built.adapter.forcedCallbackBase = base;
+        final redirect = base.startsWith('https')
+            ? 'https://app.example.com/oauth/callback'
+            : 'com.example.app:/callback';
+        final state = await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: redirect,
+        );
+        expect(state, isA<AuthStateError>());
+        final error = (state as AuthStateError).error;
+        expect(error.errorMessage, 'callback_redirect_mismatch');
+        expect(error.reason, SdkErrorReason.oauthRedirectMismatch);
+        expect(
+          built.requests.where((r) => r.url.path == '/oauth/token'),
+          isEmpty,
+        );
+      });
+    }
   });
 
   group('claimed https redirect (RFC 8252 §7.2)', () {

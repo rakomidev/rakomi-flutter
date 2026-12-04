@@ -11,7 +11,15 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     this.systemBrowserResult,
     this.connectivityInitial = true,
     this.httpsCallback = true,
+    this.ephemeralGuaranteed = true,
   });
+
+  /// What [ephemeralBrowserSessionGuaranteed] answers (`true` = iOS, `false`
+  /// = Android, where an ephemeral tab depends on the browser).
+  bool ephemeralGuaranteed;
+
+  @override
+  bool get ephemeralBrowserSessionGuaranteed => ephemeralGuaranteed;
 
   BiometricResult biometricResult;
   String? systemBrowserResult;
@@ -66,12 +74,26 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     _marker[key] = value;
   }
 
+  /// Every browser launch, in order.
+  final List<({Uri url, Uri callbackUri, bool preferEphemeral})> launches =
+      <({Uri url, Uri callbackUri, bool preferEphemeral})>[];
+
+  /// When set, answers a launch instead of [systemBrowserResult].
+  Future<String> Function(Uri url, Uri callbackUri)? onLaunch;
+
   @override
   Future<String> launchSystemBrowser(
     Uri url, {
     required Uri callbackUri,
     required bool preferEphemeral,
   }) async {
+    launches.add((
+      url: url,
+      callbackUri: callbackUri,
+      preferEphemeral: preferEphemeral,
+    ));
+    final handler = onLaunch;
+    if (handler != null) return handler(url, callbackUri);
     final r = systemBrowserResult;
     if (r == null) throw Exception('CANCELED');
     return r;
