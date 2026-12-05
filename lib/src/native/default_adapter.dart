@@ -3,7 +3,9 @@ import 'dart:io' show Platform;
 
 import 'package:app_links/app_links.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart'
     show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -29,26 +31,29 @@ import 'pinned_http_client.dart';
 ///   with Keychain for fresh-install detection).
 class DefaultRakomiNativeAdapter extends RakomiNativeAdapter
     with WidgetsBindingObserver {
-  DefaultRakomiNativeAdapter({this.certificateFingerprints})
-    : _secureStorage = const FlutterSecureStorage(
-        aOptions: AndroidOptions(
-          keyCipherAlgorithm:
-              KeyCipherAlgorithm.RSA_ECB_OAEPwithSHA_256andMGF1Padding,
-          storageCipherAlgorithm: StorageCipherAlgorithm.AES_GCM_NoPadding,
-          migrateOnAlgorithmChange: true,
-          resetOnError: true,
-        ),
-        // `first_unlock_this_device` — NOT `first_unlock` — to prevent the
-        // refresh token from entering iCloud/iTunes backup and being restored
-        // onto a different device. Mirrors the Swift SDK's
-        // `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
-        iOptions: IOSOptions(
-          accessibility: KeychainAccessibility.first_unlock_this_device,
-        ),
-        mOptions: MacOsOptions(
-          accessibility: KeychainAccessibility.first_unlock_this_device,
-        ),
-      ) {
+  DefaultRakomiNativeAdapter({
+    this.certificateFingerprints,
+    @visibleForTesting String? operatingSystemVersion,
+  }) : _operatingSystemVersion = operatingSystemVersion,
+       _secureStorage = const FlutterSecureStorage(
+         aOptions: AndroidOptions(
+           keyCipherAlgorithm:
+               KeyCipherAlgorithm.RSA_ECB_OAEPwithSHA_256andMGF1Padding,
+           storageCipherAlgorithm: StorageCipherAlgorithm.AES_GCM_NoPadding,
+           migrateOnAlgorithmChange: true,
+           resetOnError: true,
+         ),
+         // `first_unlock_this_device` — NOT `first_unlock` — to prevent the
+         // refresh token from entering iCloud/iTunes backup and being restored
+         // onto a different device. Mirrors the Swift SDK's
+         // `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+         iOptions: IOSOptions(
+           accessibility: KeychainAccessibility.first_unlock_this_device,
+         ),
+         mOptions: MacOsOptions(
+           accessibility: KeychainAccessibility.first_unlock_this_device,
+         ),
+       ) {
     _initObservers();
   }
 
@@ -64,6 +69,9 @@ class DefaultRakomiNativeAdapter extends RakomiNativeAdapter
   /// Multiple pins are supported — ship a backup pin alongside the current
   /// one to absorb cert rotation without forcing an SDK update.
   final List<String>? certificateFingerprints;
+
+  /// Replaces `Platform.operatingSystemVersion` (tests only).
+  final String? _operatingSystemVersion;
 
   final FlutterSecureStorage _secureStorage;
   final AppLinks _appLinks = AppLinks();
@@ -163,8 +171,31 @@ class DefaultRakomiNativeAdapter extends RakomiNativeAdapter
   bool get supportsHttpsCallback => httpsCallbackSupported(
     platform: defaultTargetPlatform,
     isWeb: kIsWeb,
-    operatingSystemVersion: kIsWeb ? '' : Platform.operatingSystemVersion,
+    operatingSystemVersion:
+        _operatingSystemVersion ??
+        (kIsWeb ? '' : Platform.operatingSystemVersion),
   );
+
+  @override
+  bool get ephemeralBrowserSessionGuaranteed =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.macOS);
+
+  /// Releases the plugin's pending browser call (the Android tab's callback
+  /// completes as cancelled, so the next sign-in is not blocked by it). The
+  /// browser plugin offers no call that closes a sheet or tab already shown;
+  /// the user closes it.
+  @override
+  Future<void> dismissSystemBrowser() async {
+    try {
+      await const MethodChannel(
+        'flutter_web_auth_2',
+      ).invokeMethod<void>('cleanUpDanglingCalls');
+    } catch (_) {
+      // Not available on this platform: nothing is pending to release.
+    }
+  }
 
   // ─── Deep links ─────────────────────────────────────────────────────── //
 

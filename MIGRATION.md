@@ -2,6 +2,35 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.4 → 0.5
+
+Update the dependency to `rakomi_flutter: 0.5.0` (exact pin on the 0.x line).
+
+### `signOut()` returns a `SignOutResult` and waits for the server
+
+`await auth.signOut()` still compiles; it now returns once the server end is confirmed or its
+retries ran out. Read `serverSession` / `browserSession` to tell the user when an end could not be
+confirmed. The revocation endpoint comes from the issuer's discovery document.
+
+### Persistent browser sessions end at sign-out
+
+With `preferEphemeralBrowserSession: false`, and on Android in every mode, sign-out opens the
+issuer's logout page. Register `postLogoutRedirectUri` (default: `redirectUri`) on the OAuth client
+as a post-logout redirect URI, or call `signOut(endBrowserSession: false)`.
+
+### A claimed `https` redirect URI is a domain name on the default port
+
+A `redirectUri` of scheme `https` with a port, on an IP address, on a single label or on
+`localhost` now throws an `ArgumentError`. So does one not written `https://<host>/…` with the
+host in ASCII: write an internationalised domain as its `xn--` form.
+
+### Custom native adapters
+
+Override `bool get ephemeralBrowserSessionGuaranteed` with `true` when your browser is sure to keep
+no cookie in an ephemeral session; with the default `false`, sign-out also opens the logout page.
+Override `Future<void> dismissSystemBrowser()` when your browser can be closed from code: sign-out
+calls it when the logout page has not returned within `endSessionTimeout`.
+
 ## 0.3 → 0.4
 
 Update the dependency to `rakomi_flutter: 0.4.0` (exact pin on the 0.x line).

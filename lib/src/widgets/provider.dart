@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 
@@ -14,6 +15,8 @@ import '../native/adapter.dart';
 import '../native/default_adapter.dart';
 import '../oauth/deep_link_handler.dart';
 import '../oauth/pkce.dart' show constantTimeStringEquals, randomOneTimeId;
+import '../oauth/redirect_uri_shape.dart' show redirectUriShapeError;
+import '../oauth/social_auth.dart' show nativeRedirectUriError;
 
 /// `RakomiProvider` — root SDK widget. Mounts the auth controller, the
 /// native adapter, the deep-link handler, and the AppLifecycle observer.
@@ -42,6 +45,8 @@ class RakomiProvider extends StatefulWidget {
     this.tenantId,
     this.clientId,
     this.preferEphemeralBrowserSession = true,
+    this.postLogoutRedirectUri,
+    this.endSessionTimeout = const Duration(seconds: 30),
     this.adapter,
     this.jwksUrl,
     this.refreshLeadtime = kDefaultRefreshLeadtime,
@@ -58,6 +63,17 @@ class RakomiProvider extends StatefulWidget {
         'apiBaseUrl',
         'MUST be https:// or dev-loopback (http://localhost|127.|10.)',
       );
+    }
+    // The post-logout URI is put on the wire only at sign-out; a value the
+    // server cannot register would leave the logout page stranded there.
+    final postLogout = postLogoutRedirectUri;
+    if (postLogout != null) {
+      final reason =
+          nativeRedirectUriError(postLogout, isWeb: kIsWeb) ??
+          redirectUriShapeError(postLogout);
+      if (reason != null) {
+        throw ArgumentError.value(postLogout, 'postLogoutRedirectUri', reason);
+      }
     }
     // The key set is the root of signature trust, so it gets the SAME
     // predicate as the API base URL. Left unvalidated, an `http://` value here
@@ -102,6 +118,17 @@ class RakomiProvider extends StatefulWidget {
   /// with the system browser and no iOS "wants to use … to sign in" prompt,
   /// but the hosted login does not remember the user between sign-ins.
   final bool preferEphemeralBrowserSession;
+
+  /// Where the hosted logout page returns the browser after
+  /// `RakomiAuth.signOut` ends the browser login (only with
+  /// [preferEphemeralBrowserSession] `false`). Must be registered on the
+  /// OAuth client as a post-logout redirect URI. Defaults to [redirectUri].
+  final String? postLogoutRedirectUri;
+
+  /// How long `RakomiAuth.signOut` waits for the hosted logout page to
+  /// return to the app before it reports the browser login as not ended
+  /// (`timed_out`) and dismisses the browser. Default 30 seconds.
+  final Duration endSessionTimeout;
   final RakomiNativeAdapter? adapter;
 
   /// Override where signing keys are read from. Default: the `jwks_uri`
@@ -234,6 +261,8 @@ class _RakomiProviderState extends State<RakomiProvider> {
       audience: audience,
       clientId: widget.clientId,
       preferEphemeralBrowserSession: widget.preferEphemeralBrowserSession,
+      postLogoutRedirectUri: widget.postLogoutRedirectUri ?? widget.redirectUri,
+      endSessionTimeout: widget.endSessionTimeout,
       adapter: adapter,
       jwksCache: jwksCache,
       refreshLeadtime: widget.refreshLeadtime,

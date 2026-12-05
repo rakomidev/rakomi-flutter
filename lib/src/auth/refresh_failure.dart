@@ -17,7 +17,8 @@ enum RefreshFailureKind {
   definitive,
 
   /// Any other 4xx — for example a 403 without a session-ending code, which a
-  /// proxy in front of the API can produce. Not
+  /// proxy in front of the API can produce, or a 401 rejecting the publishable
+  /// key (see [isApiKeyRejection]). Not
   /// a reason to end the session, and not worth retrying at once either.
   rejected,
 }
@@ -66,6 +67,13 @@ const Duration refreshRetryOnceDeadline = Duration(seconds: 8);
 bool isTransientHttpStatus(int status) =>
     status >= 500 || status == 429 || status == 408;
 
+/// `true` for an error code that rejects the publishable key a first-party
+/// refresh carries (`missing_api_key`, `invalid_api_key`, `api_key_disabled`,
+/// `api_key_expired`, …), not the refresh token: the app is misconfigured, and
+/// the session on the server is untouched, so it is kept.
+bool isApiKeyRejection(String? oauthError) =>
+    oauthError != null && oauthError.contains('api_key');
+
 /// Classify a refresh failure from its HTTP [status] (`0` for a transport
 /// failure) and the error code in the body, if any, as read by
 /// [refreshErrorCode].
@@ -74,6 +82,7 @@ RefreshFailureKind classifyRefreshFailure(int status, String? oauthError) {
     return RefreshFailureKind.transient;
   }
   if (status >= 400 && status < 500) {
+    if (isApiKeyRejection(oauthError)) return RefreshFailureKind.rejected;
     if (oauthError != null && _definitiveOAuthErrors.contains(oauthError)) {
       return RefreshFailureKind.definitive;
     }

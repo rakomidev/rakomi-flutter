@@ -11,7 +11,15 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     this.systemBrowserResult,
     this.connectivityInitial = true,
     this.httpsCallback = true,
+    this.ephemeralGuaranteed = true,
   });
+
+  /// What [ephemeralBrowserSessionGuaranteed] answers (`true` = iOS, `false`
+  /// = Android, where an ephemeral tab depends on the browser).
+  bool ephemeralGuaranteed;
+
+  @override
+  bool get ephemeralBrowserSessionGuaranteed => ephemeralGuaranteed;
 
   BiometricResult biometricResult;
   String? systemBrowserResult;
@@ -46,8 +54,12 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     _secure[key] = value;
   }
 
+  /// Awaited before every delete (hold it, or throw to fail the delete).
+  Future<void> Function(String key)? beforeDelete;
+
   @override
   Future<void> storageDelete(String key) async {
+    await beforeDelete?.call(key);
     _secure.remove(key);
   }
 
@@ -66,12 +78,26 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
     _marker[key] = value;
   }
 
+  /// Every browser launch, in order.
+  final List<({Uri url, Uri callbackUri, bool preferEphemeral})> launches =
+      <({Uri url, Uri callbackUri, bool preferEphemeral})>[];
+
+  /// When set, answers a launch instead of [systemBrowserResult].
+  Future<String> Function(Uri url, Uri callbackUri)? onLaunch;
+
   @override
   Future<String> launchSystemBrowser(
     Uri url, {
     required Uri callbackUri,
     required bool preferEphemeral,
   }) async {
+    launches.add((
+      url: url,
+      callbackUri: callbackUri,
+      preferEphemeral: preferEphemeral,
+    ));
+    final handler = onLaunch;
+    if (handler != null) return handler(url, callbackUri);
     final r = systemBrowserResult;
     if (r == null) throw Exception('CANCELED');
     return r;
@@ -79,6 +105,18 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
 
   @override
   bool get supportsHttpsCallback => httpsCallback;
+
+  /// How many times [dismissSystemBrowser] was called.
+  int dismissCount = 0;
+
+  /// [dismissSystemBrowser] throws (the platform has nothing to close).
+  bool dismissThrows = false;
+
+  @override
+  Future<void> dismissSystemBrowser() async {
+    dismissCount++;
+    if (dismissThrows) throw StateError('no browser to dismiss');
+  }
 
   @override
   Stream<Uri> get deepLinkStream => _deepLink.stream;

@@ -36,6 +36,12 @@ String refreshTokenKey(String tenantId) =>
 String oauthClientIdKey(String tenantId) =>
     '$kStorageNamespace.oauth_client_id.$tenantId';
 
+/// The ID token of a browser sign-in session, verified at sign-in and kept
+/// only as the `id_token_hint` of an RP-initiated logout.
+/// `rakomi.v1.id_token.<tenantId>`. Written and cleared together with the
+/// refresh token.
+String idTokenKey(String tenantId) => '$kStorageNamespace.id_token.$tenantId';
+
 /// JWKS cache key. `rakomi.v1.jwks.<tenantId>[.h.<host>]`. Holds the
 /// JSON-encoded JWKS document; ETag tracked separately.
 ///

@@ -583,6 +583,47 @@ void main() {
     );
   });
 
+  group('passwordless send paths — 429', () {
+    http.Response tooMany({String? retryAfter}) => http.Response(
+      '{"detail":"Wait.","code":"ratelimit/too_many_requests",'
+      '"details":{"retryAfter":90}}',
+      429,
+      headers: {
+        'content-type': 'application/problem+json',
+        'retry-after': ?retryAfter,
+      },
+    );
+
+    final sends = <String, Future<AuthState> Function(RakomiAuth)>{
+      '/v1/auth/email-otp': (a) => a.signInWithEmailOtp('john@example.com'),
+      '/v1/auth/magic-link': (a) => a.signInWithMagicLink('john@example.com'),
+    };
+    for (final entry in sends.entries) {
+      test('${entry.key}: Retry-After header gives retryAfter', () async {
+        final built = _buildAuth({
+          entry.key: (r) => tooMany(retryAfter: '120'),
+        });
+        final state = await entry.value(built.auth);
+        expect(state, isA<AuthStateError>());
+        final error = (state as AuthStateError).error;
+        expect(error.code, SdkErrorCode.rateLimited);
+        expect(error.httpStatus, 429);
+        expect(error.retryAfter, const Duration(seconds: 120));
+      });
+
+      test(
+        '${entry.key}: details.retryAfter when the header is absent',
+        () async {
+          final built = _buildAuth({entry.key: (r) => tooMany()});
+          final state = await entry.value(built.auth);
+          final error = (state as AuthStateError).error;
+          expect(error.code, SdkErrorCode.rateLimited);
+          expect(error.retryAfter, const Duration(seconds: 90));
+        },
+      );
+    }
+  });
+
   group('MFA verify — POST /v1/auth/mfa/verify-login', () {
     test(
       'posts mfa_challenge_token + code to /v1/auth/mfa/verify-login with X-API-Key, '
