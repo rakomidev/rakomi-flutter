@@ -1,8 +1,17 @@
-import 'package:flutter/foundation.dart' show TargetPlatform;
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart'
+    show
+        TargetPlatform,
+        debugDefaultTargetPlatformOverride,
+        defaultTargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rakomi_flutter/rakomi_flutter.dart'
+    show DefaultRakomiNativeAdapter;
 import 'package:rakomi_flutter/src/native/https_callback.dart';
 
 void main() {
+  adapterWiring();
   bool supported(TargetPlatform p, String v, {bool isWeb = false}) =>
       httpsCallbackSupported(
         platform: p,
@@ -64,5 +73,63 @@ void main() {
       expect(supported(p, ''), isTrue, reason: '$p');
     }
     expect(supported(TargetPlatform.iOS, '', isWeb: true), isTrue);
+  });
+}
+
+/// The adapter's own wiring: `supportsHttpsCallback` of the real
+/// `DefaultRakomiNativeAdapter` reads `defaultTargetPlatform` and the OS
+/// version, so an iPhone on 17.3 gets `false` from the adapter itself.
+void adapterWiring() {
+  group('DefaultRakomiNativeAdapter.supportsHttpsCallback', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    for (final (version, expected) in <(String, bool)>[
+      ('Version 17.3.1 (Build 21D61)', false),
+      ('Version 17.4 (Build 21E219)', true),
+    ]) {
+      test('iOS "$version" → $expected', () {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        final adapter = DefaultRakomiNativeAdapter(
+          operatingSystemVersion: version,
+        );
+        expect(adapter.supportsHttpsCallback, expected);
+      });
+    }
+
+    for (final (platform, expected) in <(TargetPlatform, bool)>[
+      (TargetPlatform.iOS, true),
+      (TargetPlatform.macOS, true),
+      (TargetPlatform.android, false),
+    ]) {
+      test(
+        'ephemeralBrowserSessionGuaranteed on ${platform.name} → $expected',
+        () {
+          debugDefaultTargetPlatformOverride = platform;
+          expect(
+            DefaultRakomiNativeAdapter().ephemeralBrowserSessionGuaranteed,
+            expected,
+          );
+        },
+      );
+    }
+
+    test('Android on any version → true', () {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final adapter = DefaultRakomiNativeAdapter(operatingSystemVersion: '7');
+      expect(adapter.supportsHttpsCallback, isTrue);
+    });
+
+    test('without an override it reads this host\'s real OS version', () {
+      final adapter = DefaultRakomiNativeAdapter();
+      expect(
+        adapter.supportsHttpsCallback,
+        httpsCallbackSupported(
+          platform: defaultTargetPlatform,
+          isWeb: false,
+          operatingSystemVersion: Platform.operatingSystemVersion,
+        ),
+      );
+    });
   });
 }
