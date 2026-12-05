@@ -53,6 +53,9 @@ void main() {
   // Look-alike loopback hosts: a loopback literal as a label prefix of
   // another host is no loopback host.
   const lookAlikeLoopback = <String>[
+    'http://127.0.0.1@evil.example/cb',
+    'http://localhost@evil.example/cb',
+    'http://localhost./cb',
     'http://127.0.0.1.evil.com/cb',
     'http://localhost.evil.com/cb',
     'http://[::1].evil/cb',
@@ -75,6 +78,73 @@ void main() {
         () => expect(redirectUriShapeError(uri), isNotNull),
       );
     }
+
+    // Every listed vendor namespace and handler prefix, not a hand table.
+    test('every listed vendor namespace and prefix is refused', () {
+      expect(kPlatformSchemeNamespaces, isNotEmpty);
+      expect(kPlatformSchemeLabelPrefixes, isNotEmpty);
+      for (final ns in kPlatformSchemeNamespaces) {
+        expect(isPlatformReservedScheme(ns), isTrue, reason: ns);
+        expect(
+          redirectUriShapeError('$ns.app:/x'),
+          contains('vendor'),
+          reason: ns,
+        );
+        expect(redirectUriShapeError('com.example.$ns:/x'), isNull, reason: ns);
+      }
+      for (final prefix in kPlatformSchemeLabelPrefixes) {
+        expect(
+          redirectUriShapeError('${prefix}x.example:/x'),
+          contains('vendor'),
+          reason: prefix,
+        );
+      }
+    });
+
+    group('redirectMatches', () {
+      final custom = Uri.parse('com.example.app:/callback');
+      final https = Uri.parse('https://app.example.com/oauth/callback');
+      for (final (raw, redirect, expected) in <(String, Uri, bool)>[
+        ('com.example.app:/callback?code=c', custom, true),
+        ('COM.EXAMPLE.APP:/callback?code=c', custom, true),
+        ('https://APP.example.com/oauth/callback?code=c', https, true),
+        ('com.example.app:/other?code=c', custom, false),
+        ('com.example.app://evil/callback', custom, false),
+        ('com.example.other:/callback', custom, false),
+        ('https://evil.example/oauth/callback', https, false),
+        ('https://app.example.com/oauth/callback/x', https, false),
+        ('https://app.example.com:8443/oauth/callback', https, false),
+        ('https://user@app.example.com/oauth/callback', https, false),
+        ('http://app.example.com/oauth/callback', https, false),
+      ]) {
+        test('$raw → $expected', () {
+          expect(redirectMatches(Uri.parse(raw), redirect), expected);
+        });
+      }
+    });
+
+    group('callbackMatches (the URL as the browser returned it)', () {
+      final custom = Uri.parse('com.example.app://cb/x');
+      final https = Uri.parse('https://app.example.com/oauth/callback');
+      for (final (raw, redirect, expected) in <(String, Uri, bool)>[
+        ('com.example.app://cb/x?code=c', custom, true),
+        ('https://app.example.com/oauth/callback?code=c', https, true),
+        // An empty user information is dropped by `Uri`, not here.
+        ('com.example.app://@cb/x?code=c', custom, false),
+        ('https://@app.example.com/oauth/callback', https, false),
+        ('https://app.example.com\\@evil/oauth/callback', https, false),
+        // `://` and `@` in the response are not the authority.
+        (
+          'https://app.example.com/oauth/callback?next=https://a@b',
+          https,
+          true,
+        ),
+      ]) {
+        test('$raw → $expected', () {
+          expect(callbackMatches(raw, redirect), expected);
+        });
+      }
+    });
 
     test('a platform vendor scheme names the vendor rule', () {
       expect(

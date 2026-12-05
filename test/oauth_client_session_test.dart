@@ -8,6 +8,7 @@
 // (RFC 7009). A first-party session keeps `/v1/auth/refresh`, and its sign-out
 // calls `/v1/auth/logout` with the access token that route reads.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -28,6 +29,9 @@ const String _kAudience = 'pk_test_demo';
 const String _kClientId = 'client_browser_app';
 const String _kRefreshKey = 'rakomi.v1.refresh_token.$_kTenant';
 const String _kClientKey = 'rakomi.v1.oauth_client_id.$_kTenant';
+const String _kIdTokenKey = 'rakomi.v1.id_token.$_kTenant';
+const String _kEndSession = 'https://accounts.rakomi.test/logout';
+const String _kPostLogout = 'com.example.app:/signed-out';
 
 class _MemoryJwksStorage implements JwksStorage {
   final Map<String, String> _m = {};
@@ -67,14 +71,14 @@ class _StubSigner implements NativeDpopSigner {
 late djw.RSAPrivateKey _privateKey;
 late String _jwksBody;
 
-String _accessToken() {
+String _accessToken({String aud = _kAudience, String sub = 'usr_001'}) {
   final now = DateTime.now().toUtc();
   return djw
       .JWT(
         <String, Object?>{
           'iss': _kApiBase,
-          'aud': _kAudience,
-          'sub': 'usr_001',
+          'aud': aud,
+          'sub': sub,
           'iat': now.millisecondsSinceEpoch ~/ 1000,
           'exp':
               now.add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000,
@@ -123,19 +127,62 @@ class _Harness {
       requests.where((r) => r.url.path == path).toList();
 }
 
-/// [tokenEndpoint] answers `/oauth/token`, [firstParty] `/v1/auth/refresh`.
+/// An ID token of the client for [sub].
+String _idToken({String aud = _kClientId, String sub = 'usr_001'}) =>
+    _accessToken(aud: aud, sub: sub);
+
+/// An ID token for `usr_001` with [claims] over the valid ones.
+String _idTokenWith(Map<String, Object?> claims) {
+  final now = DateTime.now().toUtc();
+  return djw
+      .JWT(
+        <String, Object?>{
+          'iss': _kApiBase,
+          'aud': _kClientId,
+          'sub': 'usr_001',
+          'iat': now.millisecondsSinceEpoch ~/ 1000,
+          'exp':
+              now.add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000,
+          ...claims,
+        },
+        header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+      )
+      .sign(_privateKey, algorithm: djw.JWTAlgorithm.RS256);
+}
+
+int _epoch(Duration fromNow) =>
+    DateTime.now().toUtc().add(fromNow).millisecondsSinceEpoch ~/ 1000;
+
+/// [tokenEndpoint] answers `/oauth/token`, [firstParty] `/v1/auth/refresh`;
+/// [revoke] answers `/oauth/revoke` (200 when it runs out), [discovery] the
+/// issuer's discovery document (`null` = the discovery host answers 503).
 _Harness _build({
   FakeRakomiNativeAdapter? adapter,
   http.Response Function()? tokenEndpoint,
   http.Response Function()? firstParty,
   DpopSession? dpopSession,
+  List<http.Response Function()>? revoke,
+  Map<String, Object?>? Function()? discovery,
+  bool ephemeral = true,
+  String? postLogoutRedirectUri = _kPostLogout,
+  Future<void>? jwksGate,
 }) {
   final requests = <http.Request>[];
+  final revokeAnswers = <http.Response Function()>[...?revoke];
   final a = adapter ?? FakeRakomiNativeAdapter();
   a.mockClient = http_test.MockClient((http.Request r) async {
     requests.add(r);
     switch (r.url.path) {
+      case '/.well-known/openid-configuration':
+      case '/.well-known/oauth-authorization-server':
+        final doc = (discovery ?? _discovery)();
+        return doc == null ? _json(503) : _json(200, doc);
+      case '/oauth/revoke':
+        return revokeAnswers.isEmpty ? _json(200) : revokeAnswers.removeAt(0)();
+      case '/logout':
+        return _json(200);
       case '/.well-known/jwks.json':
+        await jwksGate;
         return http.Response(
           _jwksBody,
           200,
@@ -159,6 +206,8 @@ _Harness _build({
     audience: _kAudience,
     adapter: a,
     clientId: _kClientId,
+    preferEphemeralBrowserSession: ephemeral,
+    postLogoutRedirectUri: postLogoutRedirectUri,
     jwksCache: JwksCache(
       tenantId: _kTenant,
       jwksUrl: Uri.parse('$_kApiBase/.well-known/jwks.json'),
@@ -166,9 +215,31 @@ _Harness _build({
       httpClient: a.mockClient,
     ),
     dpopSession: dpopSession,
-  );
+  )..signOutBackoff = const <Duration>[Duration.zero, Duration.zero];
   return _Harness(auth, a, requests);
 }
+
+Map<String, Object?>? _discovery() => <String, Object?>{
+  'issuer': _kApiBase,
+  'revocation_endpoint': '$_kApiBase/oauth/revoke',
+  'end_session_endpoint': _kEndSession,
+};
+
+Map<String, Object?> _clientSignInBody({String? idToken}) => <String, Object?>{
+  ..._signInBody(),
+  'id_token': ?idToken,
+};
+
+/// The browser returns to [callback] with the `state` it was sent, or with
+/// [state] when given.
+Future<String> Function(Uri, Uri) _returnsToApp({String? state}) =>
+    (Uri url, Uri callback) async => callback
+        .replace(
+          queryParameters: <String, String>{
+            'state': state ?? url.queryParameters['state']!,
+          },
+        )
+        .toString();
 
 Future<DpopSession> _boundSession() async {
   final s = DpopSession(
@@ -368,6 +439,1065 @@ void main() {
         final proof = logout.headers['DPoP'] ?? logout.headers['dpop'];
         expect(proof, isNotNull);
         expect(_segment(proof!, 1)['htu'], '$_kApiBase/v1/auth/logout');
+        h.auth.dispose();
+      },
+    );
+  });
+
+  group('sign-out result — the server end', () {
+    test('an ephemeral client sign-out revokes at the discovered endpoint '
+        'and reports both ends', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.ended);
+      expect(result.serverError, isNull);
+      expect(result.browserSession, BrowserSessionEnd.notNeeded);
+      final revoke = h.to('/oauth/revoke').single;
+      expect(revoke.url.toString(), '$_kApiBase/oauth/revoke');
+      expect(revoke.bodyFields, <String, String>{
+        'token': 'rt_signed_in',
+        'token_type_hint': 'refresh_token',
+        'client_id': _kClientId,
+      });
+      expect(h.adapter.launches, isEmpty);
+      h.auth.dispose();
+    });
+
+    test(
+      'the revocation endpoint comes from discovery, not apiBaseUrl',
+      () async {
+        final h = _build(
+          discovery: () => <String, Object?>{
+            'issuer': _kApiBase,
+            'revocation_endpoint': 'https://revoke.rakomi.test/oauth/revoke',
+          },
+        );
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        final result = await h.auth.signOut();
+
+        expect(result.serverSession, ServerSessionEnd.ended);
+        expect(
+          h.requests.where((r) => r.url.host == 'revoke.rakomi.test'),
+          hasLength(1),
+        );
+        expect(h.to('/oauth/revoke').single.url.host, 'revoke.rakomi.test');
+        h.auth.dispose();
+      },
+    );
+
+    for (final statuses in <List<int>>[
+      <int>[503, 200],
+      <int>[429, 200],
+      <int>[500, 502, 200],
+    ]) {
+      test('a transient revocation failure $statuses is retried', () async {
+        final h = _build(
+          revoke: <http.Response Function()>[
+            for (final s in statuses) () => _json(s),
+          ],
+        );
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        final result = await h.auth.signOut();
+
+        expect(result.serverSession, ServerSessionEnd.ended);
+        expect(h.to('/oauth/revoke'), hasLength(statuses.length));
+        h.auth.dispose();
+      });
+    }
+
+    test('a revocation that keeps failing is reported, the local session '
+        'still ends', () async {
+      final h = _build(
+        revoke: <http.Response Function()>[
+          for (var i = 0; i < 4; i++) () => _json(503),
+        ],
+      );
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.httpStatus, 503);
+      expect(result.serverError?.code, SdkErrorCode.networkError);
+      expect(h.to('/oauth/revoke'), hasLength(3));
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      h.auth.dispose();
+    });
+
+    test('a refused revocation is reported without a retry', () async {
+      final h = _build(
+        revoke: <http.Response Function()>[
+          () => _json(400, <String, Object?>{'error': 'invalid_client'}),
+        ],
+      );
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.httpStatus, 400);
+      expect(h.to('/oauth/revoke'), hasLength(1));
+      h.auth.dispose();
+    });
+
+    test(
+      'no published revocation endpoint is reported, never guessed',
+      () async {
+        final h = _build(
+          discovery: () => <String, Object?>{'issuer': _kApiBase},
+        );
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        final result = await h.auth.signOut();
+
+        expect(result.serverSession, ServerSessionEnd.notConfirmed);
+        expect(result.serverError?.errorMessage, 'revocation_endpoint_missing');
+        expect(h.to('/oauth/revoke'), isEmpty);
+        h.auth.dispose();
+      },
+    );
+
+    test(
+      'a discovery document of another issuer is a refusal, not retried',
+      () async {
+        final h = _build(
+          discovery: () => <String, Object?>{
+            'issuer': 'https://evil.rakomi.test',
+            'revocation_endpoint': 'https://evil.rakomi.test/oauth/revoke',
+          },
+        );
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        final result = await h.auth.signOut();
+
+        expect(result.serverSession, ServerSessionEnd.notConfirmed);
+        expect(result.serverError?.errorMessage, 'discovery_untrusted');
+        expect(h.to('/oauth/revoke'), isEmpty);
+        h.auth.dispose();
+      },
+    );
+
+    test('a plain http revocation_endpoint is refused, never called', () async {
+      final h = _build(
+        discovery: () => <String, Object?>{
+          'issuer': _kApiBase,
+          'revocation_endpoint': 'http://api.rakomi.test/oauth/revoke',
+        },
+      );
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.errorMessage, 'discovery_untrusted');
+      expect(h.requests.where((r) => r.url.scheme == 'http'), isEmpty);
+      expect(h.to('/oauth/revoke'), isEmpty);
+      h.auth.dispose();
+    });
+
+    test('unreachable discovery is retried, then reported', () async {
+      final h = _build(discovery: () => null);
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(h.to('/oauth/revoke'), isEmpty);
+      expect(
+        h.to('/.well-known/openid-configuration'),
+        hasLength(3),
+        reason: 'one attempt and two retries',
+      );
+      h.auth.dispose();
+    });
+
+    test('a first-party logout that keeps failing is reported', () async {
+      final requests = <http.Request>[];
+      final h = _build();
+      h.adapter.mockClient = http_test.MockClient((http.Request r) async {
+        requests.add(r);
+        if (r.url.path == '/.well-known/jwks.json') {
+          return http.Response(_jwksBody, 200);
+        }
+        if (r.url.path == '/v1/auth/logout') return _json(502);
+        return _json(200);
+      });
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: null);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.httpStatus, 502);
+      expect(
+        requests.where((r) => r.url.path == '/v1/auth/logout'),
+        hasLength(3),
+      );
+      h.auth.dispose();
+    });
+
+    test('signing out with no session ends nothing', () async {
+      final h = _build();
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.none);
+      expect(result.browserSession, BrowserSessionEnd.notNeeded);
+      expect(h.to('/oauth/revoke'), isEmpty);
+      h.auth.dispose();
+    });
+  });
+
+  group('sign-out during a refresh', () {
+    /// Routes like [_build], but [gatePath] waits for [gate] and [revoke]
+    /// answers `/oauth/revoke` per call.
+    List<http.Request> gated(
+      _Harness h, {
+      required String gatePath,
+      required Completer<http.Response> gate,
+      http.Response Function(http.Request)? revoke,
+      Completer<void>? sent,
+    }) {
+      final requests = <http.Request>[];
+      h.adapter.mockClient = http_test.MockClient((http.Request r) async {
+        requests.add(r);
+        if (r.url.path == gatePath) {
+          sent?.complete();
+          return gate.future;
+        }
+        switch (r.url.path) {
+          case '/.well-known/openid-configuration':
+          case '/.well-known/oauth-authorization-server':
+            return _json(200, _discovery());
+          case '/.well-known/jwks.json':
+            return http.Response(_jwksBody, 200);
+          case '/oauth/revoke':
+            return revoke == null ? _json(200) : revoke(r);
+          case '/v1/auth/logout':
+            return http.Response('', 204);
+          default:
+            return _json(200);
+        }
+      });
+      return requests;
+    }
+
+    test('a client refresh answered after sign-out stores and publishes '
+        'nothing, and its rotated token is revoked before "ended"', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+      );
+      final states = <AuthState>[];
+      final sub = h.auth.authStateChanges.listen(states.add);
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      final signingOut = h.auth.signOut();
+      await _drain();
+      gate.complete(_tokens());
+      final result = await signingOut;
+      final refreshed = await refreshing;
+      await _drain();
+
+      expect(refreshed, isNull);
+      expect(result.serverSession, ServerSessionEnd.ended);
+      final revoked = requests
+          .where((r) => r.url.path == '/oauth/revoke')
+          .map((r) => r.bodyFields['token'])
+          .toList();
+      expect(revoked, containsAll(<String>['rt_signed_in', 'rt_rotated']));
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(states.whereType<AuthStateAuthenticated>(), isEmpty);
+      await sub.cancel();
+      h.auth.dispose();
+    });
+
+    test('the rotated token of a late refresh that cannot be revoked makes '
+        'the end not confirmed', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+        revoke: (r) =>
+            r.bodyFields['token'] == 'rt_rotated' ? _json(503) : _json(200),
+      );
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      final signingOut = h.auth.signOut();
+      await _drain();
+      gate.complete(_tokens());
+      final result = await signingOut;
+      await refreshing;
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.httpStatus, 503);
+      h.auth.dispose();
+    });
+
+    test('a first-party refresh answered after sign-out logs out with the '
+        'access token it got', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: null);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/v1/auth/refresh',
+        gate: gate,
+        sent: sent,
+      );
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      final signingOut = h.auth.signOut();
+      await _drain();
+      final rotated = _tokens();
+      final newAccess =
+          (jsonDecode(rotated.body) as Map<String, Object?>)['access_token'];
+      gate.complete(rotated);
+      final result = await signingOut;
+      await refreshing;
+
+      expect(result.serverSession, ServerSessionEnd.ended);
+      final logouts = requests
+          .where((r) => r.url.path == '/v1/auth/logout')
+          .map((r) => r.headers['authorization'])
+          .toList();
+      expect(logouts, contains('Bearer $newAccess'));
+      expect(logouts, hasLength(2));
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      h.auth.dispose();
+    });
+
+    test('a refresh that never answers does not hold the sign-out: the end '
+        'is not confirmed', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      h.auth.signOutRefreshWait = const Duration(milliseconds: 50);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      gated(h, gatePath: '/oauth/token', gate: gate, sent: sent);
+
+      unawaited(h.auth.refreshTokens());
+      await sent.future;
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.errorMessage, 'refresh_outcome_unknown');
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      gate.complete(_json(503));
+      await _drain();
+      h.auth.dispose();
+    });
+
+    test('a refresh that never answered is not shared with the next session, '
+        'and the next sign-out does not wait for it', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      h.auth.signOutRefreshWait = const Duration(milliseconds: 50);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      var tokenRequests = 0;
+      h.adapter.mockClient = http_test.MockClient((http.Request r) async {
+        switch (r.url.path) {
+          case '/oauth/token':
+            tokenRequests++;
+            if (tokenRequests == 1) {
+              sent.complete();
+              return gate.future;
+            }
+            return _tokens();
+          case '/.well-known/openid-configuration':
+          case '/.well-known/oauth-authorization-server':
+            return _json(200, _discovery());
+          case '/.well-known/jwks.json':
+            return http.Response(_jwksBody, 200);
+          default:
+            return _json(200);
+        }
+      });
+
+      unawaited(h.auth.refreshTokens());
+      await sent.future;
+      final first = await h.auth.signOut();
+      expect(first.serverSession, ServerSessionEnd.notConfirmed);
+
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      h.auth.signOutRefreshWait = const Duration(seconds: 5);
+      final refreshed = await h.auth.refreshTokens().timeout(
+        const Duration(seconds: 2),
+      );
+      expect(refreshed, isNotNull);
+      expect(tokenRequests, 2);
+
+      final started = DateTime.now();
+      final second = await h.auth.signOut();
+      expect(
+        DateTime.now().difference(started),
+        lessThan(const Duration(seconds: 2)),
+      );
+      expect(second.serverSession, ServerSessionEnd.ended);
+      gate.complete(_json(503));
+      await _drain();
+      h.auth.dispose();
+    });
+
+    test('a refresh answer that fails verification after sign-out clears '
+        'nothing and reports no error; its tokens are ended', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+      );
+      final states = <AuthState>[];
+      final sub = h.auth.authStateChanges.listen(states.add);
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      final signingOut = h.auth.signOut();
+      await _drain();
+      gate.complete(
+        _json(200, <String, Object?>{
+          'access_token': _accessToken(aud: 'someone_else'),
+          'refresh_token': 'rt_rotated',
+          'token_type': 'Bearer',
+          'expires_in': 3600,
+        }),
+      );
+      final result = await signingOut;
+      await refreshing;
+      await _drain();
+
+      expect(result.serverSession, ServerSessionEnd.ended);
+      expect(states.whereType<AuthStateError>(), isEmpty);
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(
+        requests
+            .where((r) => r.url.path == '/oauth/revoke')
+            .map((r) => r.bodyFields['token']),
+        contains('rt_rotated'),
+      );
+      await sub.cancel();
+      h.auth.dispose();
+    });
+
+    test('a new sign-in while the old session refreshes keeps the new '
+        'session; the old refresh is ended', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+      );
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      await h.auth.completeSignIn(<String, Object?>{
+        ..._signInBody(),
+        'refresh_token': 'rt_new_session',
+      }, oauthClientId: _kClientId);
+      gate.complete(_tokens());
+      await refreshing;
+      await _drain();
+
+      expect(await h.adapter.storageRead(_kRefreshKey), 'rt_new_session');
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      expect(
+        requests
+            .where((r) => r.url.path == '/oauth/revoke')
+            .map((r) => r.bodyFields['token']),
+        contains('rt_rotated'),
+      );
+      h.auth.dispose();
+    });
+
+    test('a sign-in whose token fails verification leaves the live session '
+        'and its refresh alone', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+      );
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      await h.auth.completeSignIn(<String, Object?>{
+        ..._signInBody(),
+        'access_token': _accessToken(aud: 'someone_else'),
+        'refresh_token': 'rt_refused',
+      }, oauthClientId: _kClientId);
+      gate.complete(_tokens());
+      final refreshed = await refreshing;
+      await _drain();
+
+      expect(refreshed, isNotNull);
+      expect(await h.adapter.storageRead(_kRefreshKey), 'rt_rotated');
+      expect(
+        requests
+            .where((r) => r.url.path == '/oauth/revoke')
+            .map((r) => r.bodyFields['token']),
+        isNot(contains('rt_rotated')),
+      );
+      h.auth.dispose();
+    });
+
+    test('a sign-out while the sign-in verifies its token leaves no session; '
+        'the issued token is revoked', () async {
+      final jwks = Completer<void>();
+      final h = _build(jwksGate: jwks.future);
+      final states = <AuthState>[];
+      final sub = h.auth.authStateChanges.listen(states.add);
+
+      final signingIn = h.auth.completeSignIn(
+        _signInBody(),
+        oauthClientId: _kClientId,
+      );
+      await _drain();
+      final signedOut = await h.auth.signOut();
+      jwks.complete();
+      await signingIn;
+      await _drain();
+
+      expect(signedOut.serverSession, ServerSessionEnd.none);
+      expect(states.whereType<AuthStateAuthenticated>(), isEmpty);
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(
+        h.to('/oauth/revoke').map((r) => r.bodyFields['token']),
+        contains('rt_signed_in'),
+      );
+      await sub.cancel();
+      h.auth.dispose();
+    });
+
+    test('the previous session ending on its own refresh while the sign-in '
+        'verifies its token does not refuse the sign-in', () async {
+      final jwks = Completer<void>();
+      final h = _build(
+        jwksGate: jwks.future,
+        firstParty: () =>
+            _json(401, <String, Object?>{'error': 'invalid_grant'}),
+      );
+      // A stored first-party session from before.
+      await h.adapter.storageWrite(_kRefreshKey, 'rt_old');
+
+      final signingIn = h.auth.completeSignIn(
+        _signInBody(),
+        oauthClientId: _kClientId,
+      );
+      await _drain();
+      // Its refresh is refused definitively: that session ends locally.
+      await h.auth.refreshTokens().catchError((Object _) => null);
+      expect(h.to('/v1/auth/refresh'), hasLength(1));
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      jwks.complete();
+      final state = await signingIn;
+      await _drain();
+
+      expect(state, isA<AuthStateAuthenticated>());
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), 'rt_signed_in');
+      expect(await h.adapter.storageRead(_kClientKey), _kClientId);
+      expect(
+        h.to('/oauth/revoke').map((r) => r.bodyFields['token']),
+        isNot(contains('rt_signed_in')),
+      );
+      h.auth.dispose();
+    });
+
+    test('a sign-in verified while the previous session is still being '
+        'cleared writes its session only after that clear', () async {
+      final h = _build(
+        firstParty: () =>
+            _json(401, <String, Object?>{'error': 'invalid_grant'}),
+      );
+      await h.adapter.storageWrite(_kRefreshKey, 'rt_old');
+      final held = Completer<void>();
+      final deleting = Completer<void>();
+      h.adapter.beforeDelete = (key) {
+        if (key != _kRefreshKey || deleting.isCompleted) return Future.value();
+        deleting.complete();
+        return held.future;
+      };
+
+      // The previous session's refresh is refused: its clear starts and is
+      // held at its first delete.
+      final refreshing = h.auth.refreshTokens().catchError((Object _) => null);
+      await deleting.future;
+      final signingIn = h.auth.completeSignIn(
+        _signInBody(),
+        oauthClientId: _kClientId,
+      );
+      await _drain();
+      // Verified by now; it waits for the clear.
+      expect(h.auth.authState, isNot(isA<AuthStateAuthenticated>()));
+      held.complete();
+      final state = await signingIn;
+      await refreshing;
+      await _drain();
+
+      expect(state, isA<AuthStateAuthenticated>());
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), 'rt_signed_in');
+      expect(await h.adapter.storageRead(_kClientKey), _kClientId);
+      h.auth.dispose();
+    });
+
+    test('a clear of the previous session that fails does not fail the '
+        'sign-in waiting for it', () async {
+      final h = _build(
+        firstParty: () =>
+            _json(401, <String, Object?>{'error': 'invalid_grant'}),
+      );
+      await h.adapter.storageWrite(_kRefreshKey, 'rt_old');
+      final held = Completer<void>();
+      final deleting = Completer<void>();
+      h.adapter.beforeDelete = (key) async {
+        if (key != _kRefreshKey || deleting.isCompleted) return;
+        deleting.complete();
+        await held.future;
+        throw StateError('keychain unavailable');
+      };
+
+      final refreshing = h.auth.refreshTokens().catchError((Object _) => null);
+      await deleting.future;
+      final signingIn = h.auth.completeSignIn(
+        _signInBody(),
+        oauthClientId: _kClientId,
+      );
+      await _drain();
+      held.complete();
+      final state = await signingIn;
+      await refreshing;
+      await _drain();
+
+      expect(state, isA<AuthStateAuthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), 'rt_signed_in');
+      h.auth.dispose();
+    });
+
+    test('a refresh whose first answer is a 5xx is not retried after the '
+        'sign-out started; the end is not confirmed', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/token',
+        gate: gate,
+        sent: sent,
+      );
+
+      final refreshing = h.auth.refreshTokens();
+      await sent.future;
+      final signingOut = h.auth.signOut();
+      await _drain();
+      gate.complete(_json(500));
+      final result = await signingOut;
+      await refreshing;
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.errorMessage, 'refresh_outcome_unknown');
+      expect(requests.where((r) => r.url.path == '/oauth/token'), hasLength(1));
+      h.auth.dispose();
+    });
+
+    test(
+      'an unreadable discovery document fails closed for RFC 9207',
+      () async {
+        final h = _build(discovery: () => null);
+        expect(await h.auth.issuerAnnouncesIssParameter(), isTrue);
+        h.auth.dispose();
+      },
+    );
+
+    test('no refresh is sent while a sign-out runs', () async {
+      final h = _build();
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      final gate = Completer<http.Response>();
+      final sent = Completer<void>();
+      final requests = gated(
+        h,
+        gatePath: '/oauth/revoke',
+        gate: gate,
+        sent: sent,
+      );
+
+      final signingOut = h.auth.signOut();
+      await sent.future;
+      expect(await h.auth.refreshTokens(), isNull);
+      gate.complete(_json(200));
+      final result = await signingOut;
+
+      expect(result.serverSession, ServerSessionEnd.ended);
+      expect(requests.where((r) => r.url.path == '/oauth/token'), isEmpty);
+      h.auth.dispose();
+    });
+  });
+
+  group('the ID token of a browser sign-in', () {
+    test('a verified ID token is kept for the logout hint', () async {
+      final h = _build();
+      final idToken = _idToken();
+      await h.auth.completeSignIn(
+        _clientSignInBody(idToken: idToken),
+        oauthClientId: _kClientId,
+      );
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      expect(await h.adapter.storageRead(_kIdTokenKey), idToken);
+
+      await h.auth.signOut(endBrowserSession: false);
+      expect(await h.adapter.storageRead(_kIdTokenKey), isNull);
+      h.auth.dispose();
+    });
+
+    for (final (label, token) in <(String, String Function())>[
+      ('of another client', () => _idToken(aud: 'client_other')),
+      ('of another user', () => _idToken(sub: 'usr_other')),
+      ('with a broken signature', () => '${_idToken()}x'),
+      (
+        'signed over other claims',
+        () {
+          final parts = _idToken().split('.');
+          final other = _idToken(sub: 'usr_other').split('.');
+          return '${parts[0]}.${other[1]}.${parts[2]}';
+        },
+      ),
+      ('of another issuer', () => _idTokenWith({'iss': 'https://evil.test'})),
+      (
+        'that has expired',
+        () => _idTokenWith({
+          'iat': _epoch(const Duration(hours: -2)),
+          'exp': _epoch(const Duration(minutes: -1)),
+        }),
+      ),
+      (
+        'for several audiences without azp',
+        () => _idTokenWith({
+          'aud': <String>[_kClientId, 'client_other'],
+        }),
+      ),
+      (
+        'for several audiences authorised to another party',
+        () => _idTokenWith({
+          'aud': <String>[_kClientId, 'client_other'],
+          'azp': 'client_other',
+        }),
+      ),
+      (
+        'authorised to another party',
+        () => _idTokenWith({'azp': 'client_other'}),
+      ),
+      // An explicit null azp is present and names no client (as RN and Swift).
+      ('with azp null', () => _idTokenWith({'azp': null})),
+    ]) {
+      test('an ID token $label fails the sign-in and stores nothing', () async {
+        final h = _build();
+        await h.auth.completeSignIn(
+          _clientSignInBody(idToken: token()),
+          oauthClientId: _kClientId,
+        );
+        await _drain();
+
+        final state = h.auth.authState;
+        expect(state, isA<AuthStateError>());
+        expect(
+          (state as AuthStateError).error.errorMessage,
+          'id_token_verify_failed',
+        );
+        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+        expect(await h.adapter.storageRead(_kIdTokenKey), isNull);
+        expect(
+          h.to('/oauth/revoke'),
+          hasLength(1),
+          reason: 'the issued refresh token is revoked',
+        );
+        h.auth.dispose();
+      });
+    }
+
+    for (final (label, claims) in <(String, Map<String, Object?>)>[
+      (
+        'for several audiences authorised to this client',
+        <String, Object?>{
+          'aud': <String>[_kClientId, 'client_other'],
+          'azp': _kClientId,
+        },
+      ),
+      ('authorised to this client', <String, Object?>{'azp': _kClientId}),
+    ]) {
+      test('an ID token $label is kept', () async {
+        final h = _build();
+        final idToken = _idTokenWith(claims);
+        await h.auth.completeSignIn(
+          _clientSignInBody(idToken: idToken),
+          oauthClientId: _kClientId,
+        );
+        expect(h.auth.authState, isA<AuthStateAuthenticated>());
+        expect(await h.adapter.storageRead(_kIdTokenKey), idToken);
+        h.auth.dispose();
+      });
+    }
+
+    test('a first-party session keeps no ID token', () async {
+      final h = _build();
+      await h.auth.completeSignIn(
+        _clientSignInBody(idToken: _idToken()),
+        oauthClientId: null,
+      );
+      expect(await h.adapter.storageRead(_kIdTokenKey), isNull);
+      h.auth.dispose();
+    });
+  });
+
+  group('sign-out result — the browser end (persistent browser session)', () {
+    Future<_Harness> signedIn({
+      String? postLogoutRedirectUri = _kPostLogout,
+      Map<String, Object?>? Function()? discovery,
+      bool withIdToken = true,
+    }) async {
+      final h = _build(
+        ephemeral: false,
+        postLogoutRedirectUri: postLogoutRedirectUri,
+        discovery: discovery,
+      );
+      await h.auth.completeSignIn(
+        _clientSignInBody(idToken: withIdToken ? _idToken() : null),
+        oauthClientId: _kClientId,
+      );
+      return h;
+    }
+
+    test('opens end_session with the hint, client, return URI and a fresh '
+        'state in the shared browser session', () async {
+      final h = await signedIn();
+      h.adapter.onLaunch = _returnsToApp();
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.ended);
+      expect(result.browserSession, BrowserSessionEnd.ended);
+      final launch = h.adapter.launches.single;
+      expect(launch.preferEphemeral, isFalse);
+      expect(launch.callbackUri.toString(), _kPostLogout);
+      expect(launch.url.toString(), startsWith('$_kEndSession?'));
+      final q = launch.url.queryParameters;
+      expect(q['id_token_hint'], isNotEmpty);
+      expect(q['client_id'], _kClientId);
+      expect(q['post_logout_redirect_uri'], _kPostLogout);
+      expect(q['state']!.length, greaterThanOrEqualTo(43));
+      expect(h.to('/oauth/revoke'), hasLength(1));
+      h.auth.dispose();
+    });
+
+    test('a logout page returning another state is not an end', () async {
+      final h = await signedIn();
+      h.adapter.onLaunch = _returnsToApp(state: 'forged');
+
+      final result = await h.auth.signOut();
+
+      expect(result.browserSession, BrowserSessionEnd.notEnded);
+      expect(result.browserReason, 'callback_mismatch');
+      h.auth.dispose();
+    });
+
+    test('a logout page returning to another URI than the configured '
+        'postLogoutRedirectUri is not an end', () async {
+      final h = await signedIn();
+      h.adapter.onLaunch = (Uri url, Uri callback) async =>
+          'com.example.app:/callback?state=${url.queryParameters['state']}';
+
+      final result = await h.auth.signOut();
+
+      expect(h.adapter.launches.single.callbackUri.toString(), _kPostLogout);
+      expect(result.browserSession, BrowserSessionEnd.notEnded);
+      expect(result.browserReason, 'callback_mismatch');
+      h.auth.dispose();
+    });
+
+    test('a logout page that does not return in time is dismissed', () async {
+      final h = _build(ephemeral: false);
+      final auth = RakomiAuth(
+        tenantId: _kTenant,
+        publishableKey: 'pk_test',
+        apiBaseUrl: _kApiBase,
+        issuer: _kApiBase,
+        audience: _kAudience,
+        adapter: h.adapter,
+        clientId: _kClientId,
+        preferEphemeralBrowserSession: false,
+        postLogoutRedirectUri: _kPostLogout,
+        endSessionTimeout: const Duration(milliseconds: 50),
+        jwksCache: JwksCache(
+          tenantId: _kTenant,
+          jwksUrl: Uri.parse('$_kApiBase/.well-known/jwks.json'),
+          storage: _MemoryJwksStorage(),
+          httpClient: h.adapter.mockClient,
+        ),
+      )..signOutBackoff = const <Duration>[Duration.zero, Duration.zero];
+      h.auth.dispose();
+      await auth.completeSignIn(
+        _clientSignInBody(idToken: _idToken()),
+        oauthClientId: _kClientId,
+      );
+      h.adapter.onLaunch = (Uri url, Uri callback) =>
+          Completer<String>().future;
+
+      final result = await auth.signOut();
+
+      expect(result.browserSession, BrowserSessionEnd.notEnded);
+      expect(result.browserReason, 'timed_out');
+      expect(h.adapter.dismissCount, 1);
+      auth.dispose();
+    });
+
+    test(
+      'a logout page that cannot be dismissed is still reported timed out',
+      () async {
+        final h = _build(ephemeral: false);
+        final auth = RakomiAuth(
+          tenantId: _kTenant,
+          publishableKey: 'pk_test',
+          apiBaseUrl: _kApiBase,
+          issuer: _kApiBase,
+          audience: _kAudience,
+          adapter: h.adapter,
+          clientId: _kClientId,
+          preferEphemeralBrowserSession: false,
+          postLogoutRedirectUri: _kPostLogout,
+          endSessionTimeout: const Duration(milliseconds: 50),
+          jwksCache: JwksCache(
+            tenantId: _kTenant,
+            jwksUrl: Uri.parse('$_kApiBase/.well-known/jwks.json'),
+            storage: _MemoryJwksStorage(),
+            httpClient: h.adapter.mockClient,
+          ),
+        )..signOutBackoff = const <Duration>[Duration.zero, Duration.zero];
+        h.auth.dispose();
+        await auth.completeSignIn(
+          _clientSignInBody(idToken: _idToken()),
+          oauthClientId: _kClientId,
+        );
+        h.adapter.onLaunch = (Uri url, Uri callback) =>
+            Completer<String>().future;
+        h.adapter.dismissThrows = true;
+
+        final result = await auth.signOut();
+
+        expect(result.browserReason, 'timed_out');
+        expect(h.adapter.dismissCount, 1);
+        auth.dispose();
+      },
+    );
+
+    test('a cancelled logout page is reported', () async {
+      final h = await signedIn();
+
+      final result = await h.auth.signOut();
+
+      expect(result.browserSession, BrowserSessionEnd.notEnded);
+      expect(result.browserReason, 'cancelled');
+      h.auth.dispose();
+    });
+
+    test('every skip is reported, never silent', () async {
+      final noIdToken = await signedIn(withIdToken: false);
+      expect(
+        (await noIdToken.auth.signOut()).browserReason,
+        'id_token_missing',
+      );
+      noIdToken.auth.dispose();
+
+      final noReturn = await signedIn(postLogoutRedirectUri: null);
+      expect(
+        (await noReturn.auth.signOut()).browserReason,
+        'post_logout_redirect_uri_missing',
+      );
+      noReturn.auth.dispose();
+
+      final noEndpoint = await signedIn(
+        discovery: () => <String, Object?>{
+          'issuer': _kApiBase,
+          'revocation_endpoint': '$_kApiBase/oauth/revoke',
+        },
+      );
+      expect(
+        (await noEndpoint.auth.signOut()).browserReason,
+        'end_session_endpoint_missing',
+      );
+      noEndpoint.auth.dispose();
+
+      final notRequested = await signedIn();
+      final r = await notRequested.auth.signOut(endBrowserSession: false);
+      expect(r.browserSession, BrowserSessionEnd.notRequested);
+      expect(notRequested.adapter.launches, isEmpty);
+      notRequested.auth.dispose();
+    });
+
+    test('Android, where an ephemeral tab is not guaranteed: the browser login '
+        'is ended even with preferEphemeralBrowserSession', () async {
+      final h = _build();
+      h.adapter.ephemeralGuaranteed = false;
+      await h.auth.completeSignIn(
+        _clientSignInBody(idToken: _idToken()),
+        oauthClientId: _kClientId,
+      );
+      h.adapter.onLaunch = _returnsToApp();
+
+      final result = await h.auth.signOut();
+
+      expect(result.browserSession, BrowserSessionEnd.ended);
+      expect(h.adapter.launches.single.preferEphemeral, isFalse);
+      h.auth.dispose();
+    });
+
+    test(
+      'an https return URI on an OS without https callbacks opens nothing',
+      () async {
+        final h = await signedIn(
+          postLogoutRedirectUri: 'https://app.example.com/signed-out',
+        );
+        h.adapter.httpsCallback = false;
+
+        final result = await h.auth.signOut();
+
+        expect(result.browserReason, 'redirect_uri_https_unsupported_os');
+        expect(h.adapter.launches, isEmpty);
         h.auth.dispose();
       },
     );
