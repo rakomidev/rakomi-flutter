@@ -9,6 +9,7 @@ import '../auth/auth_state.dart';
 import '../auth/errors.dart';
 import '../auth/social_provider.dart';
 import '../internal/http_client.dart';
+import '../internal/jwt_verify.dart' show stripTrailingSlash;
 import '../internal/version.dart';
 import 'oauth_state.dart';
 import 'redirect_uri_shape.dart';
@@ -41,6 +42,9 @@ import 'redirect_uri_shape.dart';
 /// `SdkError(code: invalidConfig)` instead of a browser session that can
 /// never complete. `RakomiSignInForm`/`RakomiSignInButton` check the same
 /// condition to avoid rendering a button that would only hit this path.
+/// The scope a browser sign-in requests.
+const String kBrowserSignInScope = 'openid profile email';
+
 extension RakomiOAuthFlow on RakomiAuth {
   Future<AuthState> signInWithProviderImpl(
     SocialProvider provider, {
@@ -103,6 +107,9 @@ extension RakomiOAuthFlow on RakomiAuth {
         'state': bundle.state,
         'code_challenge': bundle.challenge,
         'code_challenge_method': 'S256',
+        // `openid` brings the ID token a later RP-initiated logout names as
+        // its `id_token_hint`; the same default as the Swift SDK.
+        'scope': kBrowserSignInScope,
         'provider': provider.wire,
       },
     );
@@ -141,7 +148,7 @@ extension RakomiOAuthFlow on RakomiAuth {
     }
 
     return _consumeCallback(
-      callback: Uri.parse(callbackUrl),
+      callbackUrl: callbackUrl,
       persisted: persisted,
       oneTimeId: bundle.oneTimeId,
       redirectUri: redirectUri,
@@ -172,13 +179,57 @@ extension RakomiOAuthFlow on RakomiAuth {
   }
 
   Future<AuthState> _consumeCallback({
-    required Uri callback,
+    required String callbackUrl,
     required PersistedOAuthState persisted,
     required String oneTimeId,
     required String redirectUri,
     required String clientId,
   }) async {
+    // The answer must arrive at the redirect URI this flow sent: same scheme,
+    // host, port and path (the browser matches a private-use callback on its
+    // scheme alone).
+    final callback = Uri.tryParse(callbackUrl);
+    if (callback == null ||
+        !callbackMatches(callbackUrl, Uri.parse(redirectUri))) {
+      const state = AuthStateError(
+        SdkError(
+          code: SdkErrorCode.oauthCallbackError,
+          reason: SdkErrorReason.oauthRedirectMismatch,
+          errorMessage: 'callback_redirect_mismatch',
+        ),
+      );
+      setState(state);
+      return state;
+    }
     final params = callback.queryParameters;
+    // RFC 9700 §4.4 / RFC 9207 mix-up defense, on an error response too (an
+    // error from another issuer is not this flow's): an `iss` that is present
+    // must be the configured issuer; a server that announces `iss` on every
+    // authorization response gets no answer without it.
+    final iss = params['iss'];
+    final String? issError;
+    if ((callback.queryParametersAll['iss']?.length ?? 0) > 1) {
+      // Two `iss` values: which one the response means is not decidable.
+      issError = 'iss_duplicate';
+    } else if (iss != null) {
+      issError = stripTrailingSlash(iss) == stripTrailingSlash(issuer)
+          ? null
+          : 'iss_mismatch';
+    } else {
+      issError = await issuerAnnouncesIssParameter() ? 'iss_missing' : null;
+    }
+    if (issError != null) {
+      final state = AuthStateError(
+        SdkError(
+          code: SdkErrorCode.oauthCallbackError,
+          reason: SdkErrorReason.oauthStateMismatch,
+          errorMessage: issError,
+        ),
+      );
+      setState(state);
+      return state;
+    }
+
     final providerError = params['error'];
     if (providerError != null) {
       final state = AuthStateError(
@@ -205,20 +256,6 @@ extension RakomiOAuthFlow on RakomiAuth {
         SdkError(
           code: SdkErrorCode.oauthCallbackError,
           reason: SdkErrorReason.oauthMissingParams,
-        ),
-      );
-      setState(state);
-      return state;
-    }
-
-    // RFC 9700 §4.4 mix-up defense: validate `iss` if present.
-    final iss = params['iss'];
-    if (iss != null && iss != issuer) {
-      const state = AuthStateError(
-        SdkError(
-          code: SdkErrorCode.oauthCallbackError,
-          reason: SdkErrorReason.oauthStateMismatch,
-          errorMessage: 'iss_mismatch',
         ),
       );
       setState(state);
@@ -366,11 +403,11 @@ Future<AuthState> performSocialSignIn(
 ///
 /// - All platforms: javascript/data/file/vbscript/about are refused.
 /// - Mobile/desktop: a claimed `https` URI (RFC 8252 §7.2; App Links on
-///   Android, Universal Links on iOS 17.4+) on a host that is not loopback
-///   or `localhost` and without user information, or a private-use scheme.
-///   Plain `http` is refused: a native app never receives it.
+///   Android, Universal Links on iOS 17.4+) on a host that is a dotted DNS
+///   name the app can claim (not `localhost` or a name below it, not an IP
+///   literal), with no port and no user information, or a private-use
+///   scheme. Plain `http` is refused: a native app never receives it.
 /// - Web: `http`/`https` are left to the registration shape (popup flow).
-@visibleForTesting
 String? nativeRedirectUriError(String redirectUri, {required bool isWeb}) {
   final uri = Uri.tryParse(redirectUri);
   if (uri == null || uri.scheme.isEmpty) return 'Not a valid URI';
@@ -383,24 +420,72 @@ String? nativeRedirectUriError(String redirectUri, {required bool isWeb}) {
         'private-use scheme — got http';
   }
   if (scheme == 'https') {
-    if (uri.userInfo.isNotEmpty) {
+    if (redirectUri.contains(r'\')) {
+      return 'A claimed https redirectUri carries no backslash';
+    }
+    // The raw authority, before `Uri` normalises it (it drops an explicit
+    // `:443` and an empty user information, and decodes the host).
+    final authority = _rawHttpsAuthority(redirectUri);
+    if (authority == null || authority.isEmpty) {
+      return 'A claimed https redirectUri is written https://<host>/…';
+    }
+    if (uri.userInfo.isNotEmpty || authority.contains('@')) {
       return 'A claimed https redirectUri carries no user information';
     }
-    if (uri.host.isEmpty || _isLoopbackHost(uri.host)) {
-      return 'A claimed https redirectUri needs a domain the app owns, not '
-          'a loopback host';
+    if (uri.hasPort || authority.contains(':')) {
+      return 'A claimed https redirectUri carries no port: App Links and '
+          'Universal Links are associated with a domain on the default port';
+    }
+    // The host as written must itself be the DNS name: an internationalised
+    // name is written in its `xn--` form, never decoded by a parser here.
+    if (!isClaimableDnsName(authority) || !isClaimableDnsName(uri.host)) {
+      return 'A claimed https redirectUri needs a domain the app owns: a '
+          'dotted DNS name, not a loopback host, an IP literal or a single '
+          'label';
     }
   }
   return null;
 }
 
-bool _isLoopbackHost(String host) {
-  var h = host.toLowerCase();
-  if (h.endsWith('.')) h = h.substring(0, h.length - 1);
-  if (h == 'localhost' || h.endsWith('.localhost')) return true;
-  if (h == '::1' || h == '[::1]') return true;
-  final octets = h.split('.');
-  return octets.length == 4 &&
-      octets.first == '127' &&
-      octets.every((o) => int.tryParse(o) != null);
+/// The authority of [raw] as written, between `https://` (any case) and the
+/// first `/`, `?` or `#`; `null` when [raw] does not start with `https://`.
+String? _rawHttpsAuthority(String raw) {
+  const prefix = 'https://';
+  if (raw.length < prefix.length ||
+      raw.substring(0, prefix.length).toLowerCase() != prefix) {
+    return null;
+  }
+  final rest = raw.substring(prefix.length);
+  var end = rest.length;
+  for (final c in const ['/', '?', '#']) {
+    final i = rest.indexOf(c);
+    if (i >= 0 && i < end) end = i;
+  }
+  return rest.substring(0, end);
+}
+
+bool _isDnsLabel(String label) {
+  if (label.isEmpty || label.length > 63) return false;
+  if (label.startsWith('-') || label.endsWith('-')) return false;
+  return label.codeUnits.every(
+    (c) => (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x2d,
+  );
+}
+
+bool _isAllDigits(String label) =>
+    label.codeUnits.every((c) => c >= 0x30 && c <= 0x39);
+
+/// True iff [host] is a DNS name of at least two labels (one trailing root
+/// dot dropped) of ASCII letters, digits and inner hyphens, whose last label
+/// is not all digits (an IPv4 literal) and that is not `localhost` or below
+/// it. An IPv6 literal, a single label and an empty host are refused: no app
+/// can claim them.
+@visibleForTesting
+bool isClaimableDnsName(String host) {
+  var name = host.toLowerCase();
+  if (name.endsWith('.')) name = name.substring(0, name.length - 1);
+  final labels = name.split('.');
+  if (labels.length < 2 || !labels.every(_isDnsLabel)) return false;
+  if (_isAllDigits(labels.last)) return false;
+  return labels.last != 'localhost';
 }

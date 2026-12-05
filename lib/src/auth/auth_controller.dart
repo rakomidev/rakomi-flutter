@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:convert' show base64Url, jsonDecode, jsonEncode, utf8;
 
-import 'package:flutter/foundation.dart' show ChangeNotifier;
+import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart' show parseHttpDate;
 
 import '../internal/http_client.dart';
+import '../internal/issuer_jwks.dart'
+    show IssuerMismatchException, discoveryOriginFor, resolveIssuerMetadata;
 import '../internal/jwks_cache.dart';
 import '../internal/jwt_verify.dart';
 import '../internal/storage_keys.dart';
 import '../internal/version.dart';
 import '../native/adapter.dart';
+import '../oauth/pkce.dart' show constantTimeStringEquals, randomState;
+import '../oauth/redirect_uri_shape.dart' show callbackMatches;
 import 'auth_event.dart';
 import 'auth_state.dart';
 import 'dpop_refresh.dart';
@@ -18,12 +22,24 @@ import 'dpop_session.dart';
 import 'email_verification.dart';
 import 'errors.dart';
 import 'refresh_failure.dart';
+import 'sign_out_result.dart';
 import 'social_provider.dart';
 import 'user.dart';
 
 /// Refresh lead-time. The controller proactively refreshes a session when the
 /// access-token's `exp` claim is within this window.
 const Duration kDefaultRefreshLeadtime = Duration(seconds: 60);
+
+/// Delays between attempts at ending the server session at sign-out after a
+/// transient failure (offline, 429, 5xx): two retries, short enough that a
+/// sign-out button does not hang. Same as the Swift and React Native SDKs.
+const List<Duration> kSignOutBackoff = <Duration>[
+  Duration(milliseconds: 500),
+  Duration(seconds: 2),
+];
+
+/// Upper bound on a server-supplied `Retry-After` honoured during sign-out.
+const Duration kSignOutMaxRetryAfter = Duration(seconds: 5);
 
 /// Default reason shown in the system biometric dialog when
 /// [RakomiAuth.requireBiometricUnlock] is on.
@@ -47,6 +63,8 @@ class RakomiAuth extends ChangeNotifier {
     required this.jwksCache,
     this.clientId,
     this.preferEphemeralBrowserSession = true,
+    this.postLogoutRedirectUri,
+    this.endSessionTimeout = const Duration(seconds: 30),
     Duration refreshLeadtime = kDefaultRefreshLeadtime,
     Duration freshAuthWindow = const Duration(seconds: 30),
     this.requireBiometricUnlock = false,
@@ -87,6 +105,31 @@ class RakomiAuth extends ChangeNotifier {
   /// with the system browser and no iOS "wants to use … to sign in" prompt,
   /// but the hosted login does not remember the user between sign-ins.
   final bool preferEphemeralBrowserSession;
+
+  /// Where the issuer's `end_session_endpoint` returns the browser after an
+  /// RP-initiated logout (OpenID Connect RP-Initiated Logout 1.0): a
+  /// `post_logout_redirect_uri` registered on the OAuth client, with the
+  /// same shape rules as a redirect URI. `RakomiProvider` passes its
+  /// `postLogoutRedirectUri`, else its `redirectUri`. Used only when
+  /// [preferEphemeralBrowserSession] is `false` (see [signOut]).
+  final String? postLogoutRedirectUri;
+
+  /// How long [signOut] waits for the answer of a refresh it found in flight
+  /// (the token was sent). Past it the end of the session the server may have
+  /// rotated to is reported [ServerSessionEnd.notConfirmed]
+  /// (`refresh_outcome_unknown`): a hung connection never holds a sign-out.
+  Duration signOutRefreshWait = const Duration(seconds: 10);
+
+  /// How long [signOut] waits for the logout page to return to the app.
+  final Duration endSessionTimeout;
+
+  /// Delays between sign-out attempts after a transient failure (tests
+  /// shorten them).
+  @visibleForTesting
+  List<Duration> signOutBackoff = kSignOutBackoff;
+
+  /// The issuer's discovery document, read once per instance.
+  Map<String, Object?>? _metadata;
   final RakomiNativeAdapter adapter;
   final JwksCache jwksCache;
   final Duration _refreshLeadtime;
@@ -125,8 +168,40 @@ class RakomiAuth extends ChangeNotifier {
   Session? _session;
   User? _user;
 
-  /// Single in-flight refresh.
+  /// Single in-flight refresh, and the session epoch it is for. A refresh of
+  /// an ended session (one a sign-out stopped waiting for) is never shared with
+  /// a later session.
   Completer<Session>? _refreshInFlight;
+  int? _refreshInFlightEpoch;
+
+  /// Advanced whenever the stored session ends or is replaced (sign-out, a
+  /// local clear, a new sign-in). A refresh captures it when it starts; one
+  /// that finds it moved on does not send the stored token, or, when the
+  /// server has already answered, stores and publishes nothing and ends the
+  /// tokens it got.
+  int _sessionEpoch = 0;
+
+  /// Advanced by an explicit end only ([signOut]), never by a refresh that
+  /// ended the previous session. A sign-in that sees it move while it
+  /// verifies is refused; one that sees only the epoch move (the previous
+  /// session's refresh failed meanwhile) goes on.
+  int _explicitEnds = 0;
+
+  /// The local clear running, if any: a sign-in writes its session only after
+  /// it, so the clear of the previous session deletes nothing of the new one.
+  Future<void>? _localSignOutRunning;
+
+  /// Sign-outs running: no refresh starts meanwhile (it could still read the
+  /// token the sign-out is about to end).
+  int _signOutsInProgress = 0;
+
+  /// Completes when the refresh exchange in flight (the token sent) has been
+  /// settled: with the outcome of ending the tokens it got when its session
+  /// ended meanwhile, otherwise with `null`. Sign-out waits for it, so its
+  /// report covers the session the server rotated to. [_refreshExchangeEpoch]
+  /// is the session epoch it belongs to: only a sign-out of that session waits.
+  Future<({ServerSessionEnd end, SdkError? error})?>? _refreshExchangeSettled;
+  int? _refreshExchangeEpoch;
 
   /// No refresh is sent before this instant: set from a transient failure's
   /// `Retry-After` (capped at [maxRefreshRetryAfter]). Until then a refresh
@@ -430,28 +505,280 @@ class RakomiAuth extends ChangeNotifier {
     }
   }
 
-  /// End the session on the server (best effort, never awaited by the local
-  /// sign-out), then clear it locally.
+  /// Sign out: clear the session locally, then end it on the server, then end
+  /// the browser login, and report what ended.
   ///
-  /// A session issued to an OAuth client revokes its refresh token at
-  /// `/oauth/revoke` (RFC 7009) with its `client_id`, which needs no access
-  /// token. A first-party session calls `/v1/auth/logout` with its access
-  /// token (`DPoP` and a proof when the session is bound).
-  Future<void> signOut() async {
+  /// The local session (storage and state) is cleared first, so it is gone
+  /// whatever the network does; the server calls use the values read before.
+  ///
+  /// A session issued to an OAuth client revokes its refresh token at the
+  /// RFC 7009 `revocation_endpoint` of the issuer's discovery document, with
+  /// its `client_id`, which needs no access token. A first-party session calls
+  /// `/v1/auth/logout` with its access token (`DPoP` and a proof when the
+  /// session is bound). A transport failure, a 429 or a 5xx is retried twice
+  /// (a `Retry-After` up to five seconds is honoured); when the end is still
+  /// not confirmed, [SignOutResult.serverSession] is
+  /// [ServerSessionEnd.notConfirmed] with the error, and the server session
+  /// lives until it expires. A first-party session signed out without an
+  /// access token in memory is not ended on the server either. A refresh in
+  /// flight when the sign-out starts stores and publishes nothing; the tokens
+  /// the server rotated to are ended as well, and that end counts in
+  /// [SignOutResult.serverSession]. No refresh starts while a sign-out runs.
+  ///
+  /// With [endBrowserSession] (the default) and
+  /// [preferEphemeralBrowserSession] off, a browser sign-in session then opens
+  /// the issuer's `end_session_endpoint` (OpenID Connect RP-Initiated Logout
+  /// 1.0) in the same browser session the sign-in used, with `client_id`,
+  /// `id_token_hint` (when the session holds an ID token),
+  /// `post_logout_redirect_uri` ([postLogoutRedirectUri]) and a
+  /// fresh `state`, so the hosted login no longer remembers the user. The URI
+  /// must be registered on the client as a post-logout redirect URI;
+  /// otherwise the page does not return to the app and the wait ends after
+  /// [endSessionTimeout]. With the ephemeral browser (the default) no page
+  /// opens where the adapter guarantees it kept no login cookie
+  /// (`RakomiNativeAdapter.ephemeralBrowserSessionGuaranteed`: iOS, macOS);
+  /// on Android, where an ephemeral tab depends on the browser, the logout
+  /// page opens as for a persistent browser. When the browser login could
+  /// not be ended, [SignOutResult.browserSession] is
+  /// [BrowserSessionEnd.notEnded] with the reason.
+  Future<SignOutResult> signOut({bool endBrowserSession = true}) async {
+    // First, before any suspension: a refresh in flight must not store or
+    // publish its rotated token once the values below are read, and none may
+    // start until this sign-out has ended the session.
+    final endedEpoch = _sessionEpoch++;
+    _explicitEnds++;
+    _signOutsInProgress++;
+    try {
+      return await _signOut(endBrowserSession, endedEpoch);
+    } finally {
+      _signOutsInProgress--;
+    }
+  }
+
+  Future<SignOutResult> _signOut(bool endBrowserSession, int endedEpoch) async {
+    // A refresh of this session whose token the server may already have
+    // rotated: its answer is awaited below, so the report covers the session
+    // rotated to. One of an earlier session (a sign-out already stopped
+    // waiting for it) is not this sign-out's.
+    final lateRefresh = _refreshExchangeEpoch == endedEpoch
+        ? _refreshExchangeSettled
+        : null;
     final refresh = await adapter.storageRead(refreshTokenKey(tenantId));
     final clientId = await adapter.storageRead(oauthClientIdKey(tenantId));
+    final idToken = await adapter.storageRead(idTokenKey(tenantId));
     // Capture the access token BEFORE `_localSignOut()` clears it —
-    // `/v1/auth/logout` is `jwtAuth()`-guarded (Bearer access token), not
-    // `apiKeyAuth()`, so a null token here means the revoke call is skipped
-    // rather than sent unauthenticated.
+    // `/v1/auth/logout` is `jwtAuth()`-guarded (Bearer access token).
     final accessToken = _accessToken;
-    if (refresh != null && clientId != null && clientId.isNotEmpty) {
-      unawaited(_revokeClientRefreshToken(refresh, clientId));
-    } else if (refresh != null && accessToken != null) {
-      unawaited(_logoutFirstParty(accessToken));
-    }
     await _localSignOut();
     _emit(AuthEventType.signedOut, AuthEventSeverity.info);
+
+    final client = (clientId == null || clientId.isEmpty) ? null : clientId;
+    ({ServerSessionEnd end, SdkError? error}) server;
+    if (refresh != null && client != null) {
+      server = await _revokeClientRefreshToken(refresh, client);
+    } else if (client == null && accessToken != null) {
+      server = await _logoutFirstParty(accessToken);
+    } else if (refresh != null) {
+      server = (
+        end: ServerSessionEnd.notConfirmed,
+        error: const SdkError(
+          code: SdkErrorCode.invalidConfig,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'sign_out_access_token_missing',
+        ),
+      );
+    } else {
+      server = (end: ServerSessionEnd.none, error: null);
+    }
+    final lateEnd = lateRefresh == null
+        ? null
+        : await lateRefresh.timeout(
+            signOutRefreshWait,
+            onTimeout: () => (
+              end: ServerSessionEnd.notConfirmed,
+              error: const SdkError(
+                code: SdkErrorCode.refreshFailed,
+                reason: SdkErrorReason.unknown,
+                errorMessage: 'refresh_outcome_unknown',
+              ),
+            ),
+          );
+    if (lateEnd != null && server.end != ServerSessionEnd.notConfirmed) {
+      // The session the refresh rotated to was ended (or not) by the refresh
+      // itself; a not confirmed end of either is the outcome.
+      if (lateEnd.end != ServerSessionEnd.none) server = lateEnd;
+    }
+
+    final BrowserSessionEnd browser;
+    String? browserReason;
+    if (!endBrowserSession) {
+      browser = BrowserSessionEnd.notRequested;
+    } else if (client == null ||
+        (preferEphemeralBrowserSession &&
+            adapter.ephemeralBrowserSessionGuaranteed)) {
+      // An ephemeral browser that kept no cookie, or no browser sign-in. On
+      // Android an ephemeral tab is not guaranteed, so the login is ended
+      // there as for a persistent browser.
+      browser = BrowserSessionEnd.notNeeded;
+    } else {
+      // Without an ID token (a refresh that returned none, a session stored
+      // before one was kept) `client_id` alone names the client whose
+      // registered post-logout URI the server returns to (OpenID Connect
+      // RP-Initiated Logout 1.0 §2).
+      browserReason = await _endBrowserLogin(
+        client,
+        idToken == null || idToken.isEmpty ? null : idToken,
+      );
+      browser = browserReason == null
+          ? BrowserSessionEnd.ended
+          : BrowserSessionEnd.notEnded;
+    }
+    return SignOutResult(
+      serverSession: server.end,
+      serverError: server.error,
+      browserSession: browser,
+      browserReason: browserReason,
+    );
+  }
+
+  /// The issuer's discovery document (cached).
+  Future<Map<String, Object?>> _issuerMetadata() async {
+    final cached = _metadata;
+    if (cached != null) return cached;
+    final inner = adapter.httpClient;
+    if (inner is! http.Client) {
+      throw StateError('Adapter httpClient must be a package:http Client');
+    }
+    final doc = await resolveIssuerMetadata(
+      issuer,
+      inner,
+      discoveryOrigin: discoveryOriginFor(issuer, apiBaseUrl),
+    );
+    _metadata = doc;
+    return doc;
+  }
+
+  /// RP-initiated logout in the system browser. `null` when the logout page
+  /// returned to the app with the `state` sent; otherwise the reason it did
+  /// not end the browser login. Nothing to undo either way: the local session
+  /// is already gone.
+  Future<String?> _endBrowserLogin(String clientId, String? idToken) async {
+    final returnUri = postLogoutRedirectUri;
+    if (returnUri == null || returnUri.isEmpty) {
+      return 'post_logout_redirect_uri_missing';
+    }
+    final parsedReturn = Uri.tryParse(returnUri);
+    if (parsedReturn == null) return 'post_logout_redirect_uri_missing';
+    if (parsedReturn.scheme.toLowerCase() == 'https' &&
+        !adapter.supportsHttpsCallback) {
+      return 'redirect_uri_https_unsupported_os';
+    }
+    final Map<String, Object?> metadata;
+    try {
+      metadata = await _issuerMetadata();
+    } catch (_) {
+      return 'discovery_unavailable';
+    }
+    final endpoint = metadata['end_session_endpoint'];
+    if (endpoint is! String || endpoint.isEmpty) {
+      return 'end_session_endpoint_missing';
+    }
+    final state = randomState();
+    final base = Uri.parse(endpoint);
+    final url = base.replace(
+      queryParameters: <String, String>{
+        ...base.queryParameters,
+        'id_token_hint': ?idToken,
+        'client_id': clientId,
+        'post_logout_redirect_uri': returnUri,
+        'state': state,
+      },
+    );
+    final String callback;
+    try {
+      callback = await adapter
+          .launchSystemBrowser(
+            url,
+            callbackUri: parsedReturn,
+            // The cookie to clear lives in the shared browser session.
+            preferEphemeral: false,
+          )
+          .timeout(endSessionTimeout);
+    } on TimeoutException {
+      // The logout page never returned (an unregistered post-logout URI, the
+      // user left it open): close it rather than leave it over the app.
+      try {
+        await adapter.dismissSystemBrowser();
+      } catch (_) {
+        // Nothing more to do: the outcome is reported either way.
+      }
+      return 'timed_out';
+    } catch (_) {
+      return 'cancelled';
+    }
+    final returned = Uri.tryParse(callback);
+    if (returned == null ||
+        !callbackMatches(callback, parsedReturn) ||
+        !constantTimeStringEquals(
+          returned.queryParameters['state'] ?? '',
+          state,
+        )) {
+      return 'callback_mismatch';
+    }
+    return null;
+  }
+
+  /// Run [attempt] until the server answers 2xx, retrying a transport
+  /// failure, a 429 or a 5xx after [signOutBackoff] (or the server's
+  /// `Retry-After`, capped at [kSignOutMaxRetryAfter]).
+  Future<({ServerSessionEnd end, SdkError? error})> _endServerSessionWithRetry(
+    Future<http.Response> Function() attempt,
+  ) async {
+    var index = 0;
+    while (true) {
+      SdkError error;
+      Duration? wait;
+      var retryable = false;
+      try {
+        final r = await attempt();
+        final status = r.statusCode;
+        if (status >= 200 && status < 300) {
+          return (end: ServerSessionEnd.ended, error: null);
+        }
+        final transient = isTransientHttpStatus(status);
+        final retryAfter = parseRetryAfter(
+          r.headers['retry-after'],
+          DateTime.now(),
+        );
+        error = SdkError(
+          code: transient ? SdkErrorCode.networkError : SdkErrorCode.unknown,
+          reason: transient ? SdkErrorReason.network : SdkErrorReason.unknown,
+          errorMessage: 'sign_out_http_$status',
+          httpStatus: status,
+          retryAfter: retryAfter,
+        );
+        retryable = transient;
+        wait = retryAfter;
+      } on SdkError catch (e) {
+        error = e;
+        retryable = e.code == SdkErrorCode.networkError;
+      } catch (e) {
+        error = SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: 'sign_out_network_failure',
+          cause: e,
+        );
+        retryable = true;
+      }
+      if (!retryable || index >= signOutBackoff.length) {
+        return (end: ServerSessionEnd.notConfirmed, error: error);
+      }
+      var delay = wait ?? signOutBackoff[index];
+      if (delay > kSignOutMaxRetryAfter) delay = kSignOutMaxRetryAfter;
+      index++;
+      await Future<void>.delayed(delay);
+    }
   }
 
   /// Programmatic social sign-in entry point.
@@ -488,6 +815,7 @@ class RakomiAuth extends ChangeNotifier {
       <String, Object?>{'email': email},
       headers: _apiKeyHeaders(),
     );
+    if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
     if (r.statusCode != 200 && r.statusCode != 202) {
       return _emitErrorState(
         const SdkError(
@@ -506,6 +834,7 @@ class RakomiAuth extends ChangeNotifier {
       <String, Object?>{'email': email},
       headers: _apiKeyHeaders(),
     );
+    if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
     if (r.statusCode != 200 && r.statusCode != 202) {
       return _emitErrorState(
         const SdkError(
@@ -581,7 +910,21 @@ class RakomiAuth extends ChangeNotifier {
   /// [biometricChecked] is true only when the caller has just passed the
   /// biometric lock itself (hydration), so one cold start prompts once.
   Future<Session?> _refresh({bool biometricChecked = false}) async {
-    if (_refreshInFlight != null) return _refreshInFlight!.future;
+    if (_refreshInFlight != null && _refreshInFlightEpoch == _sessionEpoch) {
+      return _refreshInFlight!.future;
+    }
+    if (_signOutsInProgress > 0) {
+      // The session is ending: a refresh now could rotate the token the
+      // sign-out is about to end.
+      _emit(
+        AuthEventType.refreshFailed,
+        AuthEventSeverity.info,
+        errorMessage: 'session_ended_during_refresh',
+      );
+      return null;
+    }
+    // The session this refresh is for; see [_sessionEpoch].
+    final epoch = _sessionEpoch;
     final heldUntil = _refreshHeldUntil;
     if (heldUntil != null && DateTime.now().isBefore(heldUntil)) {
       // The server asked for a pause (`Retry-After`). Report the same transient
@@ -599,6 +942,7 @@ class RakomiAuth extends ChangeNotifier {
     }
     final completer = Completer<Session>();
     _refreshInFlight = completer;
+    _refreshInFlightEpoch = epoch;
     // The initiating caller observes the outcome via this method's own return
     // value (a `Session?` / a thrown error from `hydrate`); the shared `completer`
     // future is what CONCURRENT callers await for single-flight dedup. Register a
@@ -609,6 +953,7 @@ class RakomiAuth extends ChangeNotifier {
     unawaited(
       completer.future.then<void>((_) {}, onError: (Object e, StackTrace s) {}),
     );
+    Completer<({ServerSessionEnd end, SdkError? error})?>? exchangeSettled;
     try {
       _emit(AuthEventType.refreshStarted, AuthEventSeverity.info);
       // Biometric lock: prompt BEFORE the stored credential is read.
@@ -626,6 +971,15 @@ class RakomiAuth extends ChangeNotifier {
         }
       }
       final token = await adapter.storageRead(refreshTokenKey(tenantId));
+      final storedClientId = await adapter.storageRead(
+        oauthClientIdKey(tenantId),
+      );
+      if (epoch != _sessionEpoch) {
+        // Ended or replaced while the lock prompt or the reads ran: the token
+        // read may be the one a sign-out is ending. Nothing is sent.
+        _completeSessionEndedDuringRefresh(completer);
+        return null;
+      }
       if (token == null) {
         _emit(
           AuthEventType.refreshFailed,
@@ -641,7 +995,45 @@ class RakomiAuth extends ChangeNotifier {
       // bounded nonce retry + three-class taxonomy). Otherwise a plain Bearer
       // refresh. The single-flight guard above is set BEFORE any async signing,
       // so the TOCTOU window is pinned.
-      final exchange = await _exchangeWithOneImmediateRetry(token);
+      // Set in the same synchronous step as the epoch check above, so a
+      // sign-out that starts later finds it and waits for the answer.
+      exchangeSettled = Completer<({ServerSessionEnd end, SdkError? error})?>();
+      _refreshExchangeSettled = exchangeSettled.future;
+      _refreshExchangeEpoch = epoch;
+      final exchange = await _exchangeWithOneImmediateRetry(token, epoch);
+      if (epoch != _sessionEpoch) {
+        // The session ended or was replaced while the server answered:
+        // nothing is stored or published, and tokens it issued are ended.
+        final access = exchange.body?['access_token'];
+        final rotated = exchange.body?['refresh_token'];
+        final ({ServerSessionEnd end, SdkError? error})? discarded;
+        if (access is String &&
+            exchange.statusCode >= 200 &&
+            exchange.statusCode < 300) {
+          discarded = await _discardRefreshedTokens(
+            clientId: storedClientId,
+            accessToken: access,
+            rotatedRefreshToken: rotated is String ? rotated : null,
+          );
+        } else if (exchange.uncertainAfterStatus != null ||
+            (exchange.statusCode >= 200 && exchange.statusCode < 300)) {
+          // The server may have rotated the token to one never read here:
+          // that session cannot be ended, nor shown to have ended.
+          discarded = (
+            end: ServerSessionEnd.notConfirmed,
+            error: const SdkError(
+              code: SdkErrorCode.refreshFailed,
+              reason: SdkErrorReason.unknown,
+              errorMessage: 'refresh_outcome_unknown',
+            ),
+          );
+        } else {
+          discarded = null;
+        }
+        exchangeSettled.complete(discarded);
+        _completeSessionEndedDuringRefresh(completer);
+        return null;
+      }
 
       // A 5xx after which the server may already have rotated the token, or a
       // transport failure (the answer may have been lost after the rotation),
@@ -694,6 +1086,13 @@ class RakomiAuth extends ChangeNotifier {
         // `invalid_refresh_token` ⇒ full local sign-out → re-login re-binds a
         // fresh key. `dpop_prover_unavailable` ⇒ same (no usable session).
         await _localSignOut();
+        // After a 2xx the SDK cannot use, the rotated refresh token that
+        // answer carried (if readable) is ended.
+        _endUnusedTokens(
+          clientId: storedClientId,
+          accessToken: null,
+          refreshToken: exchange.unusableAnswerRefreshToken,
+        );
         completer.completeError(
           SdkError(
             code: dpopErr.errorClass == DpopRefreshErrorClass.network
@@ -726,6 +1125,13 @@ class RakomiAuth extends ChangeNotifier {
           errorMessage: 'refresh_response_unreadable',
         );
         await _localSignOut();
+        // The rotated refresh token, when the answer still carries one, is
+        // ended: left alone it would stay valid until it expires.
+        _endUnusedTokens(
+          clientId: storedClientId,
+          accessToken: null,
+          refreshToken: exchange.unusableAnswerRefreshToken,
+        );
         completer.completeError(
           SdkError(
             code: SdkErrorCode.refreshFailed,
@@ -767,6 +1173,19 @@ class RakomiAuth extends ChangeNotifier {
       }
       final refreshToken = body!['refresh_token'] as String? ?? token;
       if (!await _verifyToken(accessToken!)) {
+        if (epoch != _sessionEpoch) {
+          // Ended while the token was verified: the answer belongs to the
+          // ended session; a newer one is never cleared by it.
+          exchangeSettled.complete(
+            await _discardRefreshedTokens(
+              clientId: storedClientId,
+              accessToken: accessToken,
+              rotatedRefreshToken: body['refresh_token'] as String?,
+            ),
+          );
+          _completeSessionEndedDuringRefresh(completer);
+          return null;
+        }
         // The server has rotated the stored refresh token; keeping the old one
         // would make the next refresh a reuse. End the session locally.
         _emit(
@@ -775,6 +1194,14 @@ class RakomiAuth extends ChangeNotifier {
           errorMessage: 'access_token_verify_failed',
         );
         await _localSignOut();
+        // The tokens of this answer are ended: the refresh token it carries
+        // (or, not rotated, the one presented, still live) for a client
+        // session, the session of its access token for a first-party one.
+        _endUnusedTokens(
+          clientId: storedClientId,
+          accessToken: accessToken,
+          refreshToken: refreshToken,
+        );
         completer.completeError(
           const SdkError(
             code: SdkErrorCode.refreshFailed,
@@ -784,9 +1211,33 @@ class RakomiAuth extends ChangeNotifier {
         );
         return null;
       }
+      if (epoch != _sessionEpoch) {
+        exchangeSettled.complete(
+          await _discardRefreshedTokens(
+            clientId: storedClientId,
+            accessToken: accessToken,
+            rotatedRefreshToken: body['refresh_token'] as String?,
+          ),
+        );
+        _completeSessionEndedDuringRefresh(completer);
+        return null;
+      }
       try {
         await adapter.storageWrite(refreshTokenKey(tenantId), refreshToken);
       } catch (e) {
+        if (epoch != _sessionEpoch) {
+          // Ended while the token was written: nothing is reported over the
+          // sign-out, and the tokens the server issued are ended.
+          exchangeSettled.complete(
+            await _discardRefreshedTokens(
+              clientId: storedClientId,
+              accessToken: accessToken,
+              rotatedRefreshToken: body['refresh_token'] as String?,
+            ),
+          );
+          _completeSessionEndedDuringRefresh(completer);
+          return null;
+        }
         // Persistence failed → don't claim authenticated. Surfacing
         // AuthStateAuthenticated below would silently mask the failure,
         // and the next cold-start hydrate would find no refresh token.
@@ -803,6 +1254,23 @@ class RakomiAuth extends ChangeNotifier {
           errorMessage: 'storage_write_failed',
         );
         completer.completeError(err);
+        return null;
+      }
+      if (epoch != _sessionEpoch) {
+        // A sign-out ran during the write: it read the old token or this one;
+        // this one goes either way.
+        final stored = await adapter.storageRead(refreshTokenKey(tenantId));
+        if (stored != null && constantTimeStringEquals(stored, refreshToken)) {
+          await adapter.storageDelete(refreshTokenKey(tenantId));
+        }
+        exchangeSettled.complete(
+          await _discardRefreshedTokens(
+            clientId: storedClientId,
+            accessToken: accessToken,
+            rotatedRefreshToken: body['refresh_token'] as String?,
+          ),
+        );
+        _completeSessionEndedDuringRefresh(completer);
         return null;
       }
       _accessToken = accessToken;
@@ -828,6 +1296,21 @@ class RakomiAuth extends ChangeNotifier {
       // leaving the caller stuck (no state change) and handing a concurrent
       // `await`er a raw, untyped exception (`errors.dart`'s own documented
       // invariant: errors never throw across the public API surface).
+      if (!completer.isCompleted && epoch != _sessionEpoch) {
+        // The session ended meanwhile: no error state over the sign-out. What
+        // the server did with the token sent is unknown.
+        if (exchangeSettled != null && !exchangeSettled.isCompleted) {
+          exchangeSettled.complete((
+            end: ServerSessionEnd.notConfirmed,
+            error: const SdkError(
+              code: SdkErrorCode.refreshFailed,
+              reason: SdkErrorReason.unknown,
+              errorMessage: 'refresh_outcome_unknown',
+            ),
+          ));
+        }
+        _completeSessionEndedDuringRefresh(completer);
+      }
       if (!completer.isCompleted) {
         final err = SdkError(
           code: SdkErrorCode.networkError,
@@ -845,8 +1328,74 @@ class RakomiAuth extends ChangeNotifier {
       }
       return null;
     } finally {
-      _refreshInFlight = null;
+      // A later refresh (of a newer session) keeps its own slot.
+      if (identical(_refreshInFlight, completer)) {
+        _refreshInFlight = null;
+        _refreshInFlightEpoch = null;
+      }
+      if (exchangeSettled != null) {
+        if (!exchangeSettled.isCompleted) exchangeSettled.complete(null);
+        if (identical(_refreshExchangeSettled, exchangeSettled.future)) {
+          _refreshExchangeSettled = null;
+          _refreshExchangeEpoch = null;
+        }
+      }
     }
+  }
+
+  void _completeSessionEndedDuringRefresh(Completer<Session> completer) {
+    _emit(
+      AuthEventType.refreshFailed,
+      AuthEventSeverity.info,
+      errorMessage: 'session_ended_during_refresh',
+    );
+    completer.completeError(
+      const SdkError(
+        code: SdkErrorCode.refreshFailed,
+        reason: SdkErrorReason.refreshRevoked,
+        errorMessage: 'session_ended_during_refresh',
+      ),
+    );
+  }
+
+  /// End the tokens a refresh got after its session ended: the server issued
+  /// them, so left alone they would stay valid until they expire. A client
+  /// session revokes the rotated refresh token (RFC 7009); a first-party
+  /// session logs out with the new access token.
+  Future<({ServerSessionEnd end, SdkError? error})> _discardRefreshedTokens({
+    required String? clientId,
+    required String accessToken,
+    required String? rotatedRefreshToken,
+  }) async {
+    if (clientId != null && clientId.isNotEmpty) {
+      if (rotatedRefreshToken == null || rotatedRefreshToken.isEmpty) {
+        // Not rotated: the token the sign-out revokes is still the live one.
+        return (end: ServerSessionEnd.ended, error: null);
+      }
+      return _revokeClientRefreshToken(rotatedRefreshToken, clientId);
+    }
+    return _logoutFirstParty(accessToken);
+  }
+
+  /// End, best effort and without waiting, the tokens of an answer this SDK
+  /// clears or never stores while no sign-out covers them (it ran after the
+  /// local clear): left alone they would stay valid until they expire. A
+  /// client session revokes [refreshToken] (RFC 7009); a first-party session
+  /// logs out with [accessToken]. A first-party answer without an access token
+  /// cannot be ended: the API has no first-party endpoint that takes the
+  /// refresh token.
+  void _endUnusedTokens({
+    required String? clientId,
+    required String? accessToken,
+    required String? refreshToken,
+  }) {
+    if (clientId != null && clientId.isNotEmpty) {
+      if (refreshToken == null || refreshToken.isEmpty) return;
+      unawaited(_revokeClientRefreshToken(refreshToken, clientId));
+      return;
+    }
+    if (accessToken == null || accessToken.isEmpty) return;
+    unawaited(_logoutFirstParty(accessToken));
   }
 
   /// One refresh with the 5xx policy: a status for which
@@ -859,12 +1408,16 @@ class RakomiAuth extends ChangeNotifier {
   /// [_RefreshExchange.uncertainAfterStatus]. Never a third request.
   Future<_RefreshExchange> _exchangeWithOneImmediateRetry(
     String refreshToken,
+    int epoch,
   ) async {
     final started = DateTime.now();
     final first = await _performRefreshExchange(refreshToken);
     final status = _retryOnceStatusOf(first);
     if (status == null) return first;
-    if (DateTime.now().difference(started) > refreshRetryOnceDeadline) {
+    // No retry once the session ended: the token may be the one a sign-out is
+    // ending. The outcome of the first request stays unknown.
+    if (epoch != _sessionEpoch ||
+        DateTime.now().difference(started) > refreshRetryOnceDeadline) {
       return _RefreshExchange(statusCode: status, uncertainAfterStatus: status);
     }
     final second = await _performRefreshExchange(refreshToken);
@@ -919,6 +1472,8 @@ class RakomiAuth extends ChangeNotifier {
     final endpoint = clientId != null
         ? '$apiBaseUrl/oauth/token'
         : '$apiBaseUrl/v1/auth/refresh';
+    // The refresh token of a 2xx answer without an access token, if readable.
+    String? unusableAnswerRefreshToken;
 
     // The poster performs ONE HTTP attempt: optionally with a `DPoP` proof header.
     // It captures clock skew, reads the `DPoP-Nonce` response header, and decodes
@@ -951,6 +1506,10 @@ class RakomiAuth extends ChangeNotifier {
         // caller ends the session (the token was consumed), never re-sends it.
         try {
           final body = decodeJsonBody(response);
+          final rotated = body['refresh_token'];
+          if (body['access_token'] == null && rotated is String) {
+            unusableAnswerRefreshToken = rotated;
+          }
           return TokenPostResult(
             statusCode: response.statusCode,
             tokenType: body['token_type'] as String?,
@@ -1000,6 +1559,7 @@ class RakomiAuth extends ChangeNotifier {
         body: result.isOk ? _bodyOf(result) : null,
         oauthError: result.oauthError,
         retryAfter: result.retryAfter,
+        unusableAnswerRefreshToken: unusableAnswerRefreshToken,
       );
     }
 
@@ -1012,7 +1572,11 @@ class RakomiAuth extends ChangeNotifier {
       session: session,
     );
     if (!outcome.isOk) {
-      return _RefreshExchange(statusCode: 0, dpopError: outcome.error);
+      return _RefreshExchange(
+        statusCode: 0,
+        dpopError: outcome.error,
+        unusableAnswerRefreshToken: unusableAnswerRefreshToken,
+      );
     }
     return _RefreshExchange(statusCode: 200, body: _bodyOf(outcome.tokens!));
   }
@@ -1025,12 +1589,12 @@ class RakomiAuth extends ChangeNotifier {
     if (r.tokenType != null) 'token_type': r.tokenType,
   };
 
-  Future<bool> _verifyToken(String token) async {
+  Future<bool> _verifyToken(String token, {String? expectedAudience}) async {
     try {
       var keys = await jwksCache.getKeys();
       final verifier = JwtVerifier(
         expectedIssuer: issuer,
-        expectedAudience: audience,
+        expectedAudience: expectedAudience ?? audience,
       );
       var result = verifier.verify(
         token: token,
@@ -1048,6 +1612,36 @@ class RakomiAuth extends ChangeNotifier {
         );
       }
       return result is JwtVerifyOk;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// OpenID Connect Core §3.1.3.7 checks of a code exchange's ID token
+  /// beyond signature and `iss`: `aud` names [clientId], `exp` is present,
+  /// `azp` is [clientId] when `aud` names more than one party (and whenever
+  /// `azp` is present), `sub` is the access token's. `nonce` is not checked:
+  /// the SDK sends none (PKCE binds the code to this flow).
+  Future<bool> _verifyIdToken(
+    String idToken,
+    String clientId,
+    String accessToken,
+  ) async {
+    if (!await _verifyToken(idToken, expectedAudience: clientId)) return false;
+    try {
+      final payload = _decodeJwtPayload(idToken);
+      final aud = payload['aud'];
+      final azp = payload['azp'];
+      // A present `azp` (an explicit null included) must name this client,
+      // as the Swift and React Native SDKs read it.
+      if ((aud is List && aud.length > 1) || payload.containsKey('azp')) {
+        if (azp != clientId) return false;
+      }
+      final sub = payload['sub'];
+      return payload['exp'] is num &&
+          sub is String &&
+          sub.isNotEmpty &&
+          sub == _decodeJwtPayload(accessToken)['sub'];
     } catch (_) {
       return false;
     }
@@ -1256,6 +1850,12 @@ class RakomiAuth extends ChangeNotifier {
     final access = body['access_token'] as String?;
     final refresh = body['refresh_token'] as String?;
     if (access == null || refresh == null) {
+      // Whatever half the server issued is ended, not left valid.
+      _endUnusedTokens(
+        clientId: oauthClientId,
+        accessToken: access,
+        refreshToken: refresh,
+      );
       return _emitErrorState(
         const SdkError(
           code: SdkErrorCode.signInFailed,
@@ -1264,7 +1864,19 @@ class RakomiAuth extends ChangeNotifier {
         ),
       );
     }
+    // The session this sign-in may replace. It is replaced (the epoch raised)
+    // only once the tokens verified: a sign-in that fails leaves the live
+    // session, and a refresh of it in flight, alone. A sign-out while this one
+    // verifies or writes ends it (checked after every await below); the
+    // previous session ending on its own refresh meanwhile does not.
+    final explicitEnds = _explicitEnds;
     if (!await _verifyToken(access)) {
+      // The tokens are never stored; left alone they would stay valid.
+      _endUnusedTokens(
+        clientId: oauthClientId,
+        accessToken: access,
+        refreshToken: refresh,
+      );
       return _emitErrorState(
         const SdkError(
           code: SdkErrorCode.signInFailed,
@@ -1273,13 +1885,59 @@ class RakomiAuth extends ChangeNotifier {
         ),
       );
     }
+    // The ID token of a browser sign-in is kept only as the `id_token_hint`
+    // of an RP-initiated logout, and only once verified: signed by the
+    // issuer, issued to this client, for the user of the access token.
+    final rawIdToken = body['id_token'];
+    final idToken =
+        oauthClientId != null && rawIdToken is String && rawIdToken.isNotEmpty
+        ? rawIdToken
+        : null;
+    if (idToken != null &&
+        !await _verifyIdToken(idToken, oauthClientId!, access)) {
+      // The server issued a refresh token the SDK will not keep; left alone it
+      // would stay valid until it expires.
+      unawaited(_revokeClientRefreshToken(refresh, oauthClientId));
+      return _emitErrorState(
+        const SdkError(
+          code: SdkErrorCode.signInFailed,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'id_token_verify_failed',
+        ),
+      );
+    }
+    // The previous session may be ending locally (its refresh was refused):
+    // that clear finishes before anything of this session is written. A clear
+    // that failed is its caller's error; this sign-in goes on.
+    for (
+      var clearing = _localSignOutRunning;
+      clearing != null;
+      clearing = _localSignOutRunning
+    ) {
+      try {
+        await clearing;
+      } catch (_) {
+        // Reported by the clear's own caller.
+      }
+    }
+    if (explicitEnds != _explicitEnds) {
+      return _signInEndedMeanwhile(access, refresh, oauthClientId);
+    }
+    // Verified: the new session replaces the stored one before the first
+    // write, so a refresh of the old one still in flight stores nothing over
+    // it (and ends the tokens it got).
+    final epoch = ++_sessionEpoch;
     try {
       // The client marker goes first, so a stored refresh token is never
       // paired with another session's marker; if it cannot be written the
       // refresh token is not stored either.
       await adapter.storageDelete(oauthClientIdKey(tenantId));
+      await adapter.storageDelete(idTokenKey(tenantId));
       if (oauthClientId != null) {
         await adapter.storageWrite(oauthClientIdKey(tenantId), oauthClientId);
+      }
+      if (idToken != null) {
+        await adapter.storageWrite(idTokenKey(tenantId), idToken);
       }
       await adapter.storageWrite(refreshTokenKey(tenantId), refresh);
     } catch (e) {
@@ -1292,6 +1950,17 @@ class RakomiAuth extends ChangeNotifier {
           cause: e,
         ),
       );
+    }
+    if (epoch != _sessionEpoch) {
+      // A sign-out ran during the writes: it read these tokens or the old
+      // ones; these go either way.
+      final stored = await adapter.storageRead(refreshTokenKey(tenantId));
+      if (stored != null && constantTimeStringEquals(stored, refresh)) {
+        await adapter.storageDelete(refreshTokenKey(tenantId));
+        await adapter.storageDelete(oauthClientIdKey(tenantId));
+        await adapter.storageDelete(idTokenKey(tenantId));
+      }
+      return _signInEndedMeanwhile(access, refresh, oauthClientId);
     }
     // A new session from sign-in: any restore left pending by a transiently
     // failed cold start is moot, and a Retry-After hold that applied to the
@@ -1309,12 +1978,36 @@ class RakomiAuth extends ChangeNotifier {
     return _state;
   }
 
+  /// A sign-in whose session ended (a sign-out) before it was published: no
+  /// session, no error state over the sign-out, and the tokens the server
+  /// issued are ended (revoked for a client session, logged out otherwise).
+  Future<AuthState> _signInEndedMeanwhile(
+    String access,
+    String refresh,
+    String? oauthClientId,
+  ) async {
+    _emit(
+      AuthEventType.signInFailed,
+      AuthEventSeverity.info,
+      errorMessage: 'session_ended_during_sign_in',
+    );
+    if (oauthClientId != null) {
+      unawaited(_revokeClientRefreshToken(refresh, oauthClientId));
+    } else {
+      unawaited(_logoutFirstParty(access));
+    }
+    return _state;
+  }
+
   /// `POST /v1/auth/logout` is `jwtAuth()`-guarded and reads NOTHING from
   /// the body (session/user come from the access token the middleware
-  /// verified). A DPoP-bound access token travels as `DPoP` with a proof.
-  Future<void> _logoutFirstParty(String accessToken) async {
-    try {
-      final url = '$apiBaseUrl/v1/auth/logout';
+  /// verified). A DPoP-bound access token travels as `DPoP` with a fresh
+  /// proof per attempt.
+  Future<({ServerSessionEnd end, SdkError? error})> _logoutFirstParty(
+    String accessToken,
+  ) {
+    final url = '$apiBaseUrl/v1/auth/logout';
+    return _endServerSessionWithRetry(() async {
       var headers = <String, String>{'Authorization': 'Bearer $accessToken'};
       final session = _dpopSession;
       if (session != null && session.isBound) {
@@ -1324,39 +2017,71 @@ class RakomiAuth extends ChangeNotifier {
           'DPoP': proof,
         };
       }
-      await _http.postJson(
+      return _http.postJson(
         Uri.parse(url),
         const <String, Object?>{},
         headers: headers,
       );
-    } catch (_) {
-      /* best-effort */
-    }
+    });
   }
 
-  /// RFC 7009 revocation of an OAuth client session's refresh token: a public
-  /// client authenticates by its `client_id` alone. Ends the server session
-  /// even when no access token is held.
-  Future<void> _revokeClientRefreshToken(
+  /// RFC 7009 revocation of an OAuth client session's refresh token at the
+  /// `revocation_endpoint` of the issuer's discovery document: a public client
+  /// authenticates by its `client_id` alone, so this ends the server session
+  /// even when no access token is held. A document that publishes no
+  /// revocation endpoint is reported, never replaced by a guessed URL.
+  Future<({ServerSessionEnd end, SdkError? error})> _revokeClientRefreshToken(
     String refreshToken,
     String clientId,
-  ) async {
-    try {
-      await _http
-          .postForm(Uri.parse('$apiBaseUrl/oauth/revoke'), <String, String>{
-            'token': refreshToken,
-            'token_type_hint': 'refresh_token',
-            'client_id': clientId,
-          });
-    } catch (_) {
-      /* best-effort */
-    }
+  ) {
+    return _endServerSessionWithRetry(() async {
+      final Map<String, Object?> metadata;
+      try {
+        metadata = await _issuerMetadata();
+      } on IssuerMismatchException catch (e) {
+        // A document of another issuer is a refusal, not an outage.
+        throw SdkError(
+          code: SdkErrorCode.invalidConfig,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'discovery_untrusted',
+          cause: e,
+        );
+      } on FormatException catch (e) {
+        throw SdkError(
+          code: SdkErrorCode.invalidConfig,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'discovery_untrusted',
+          cause: e,
+        );
+      } catch (e) {
+        // Offline or an error status: retried as a transport failure.
+        throw SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: 'discovery_unavailable',
+          cause: e,
+        );
+      }
+      final endpoint = metadata['revocation_endpoint'];
+      if (endpoint is! String || endpoint.isEmpty) {
+        throw const SdkError(
+          code: SdkErrorCode.invalidConfig,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'revocation_endpoint_missing',
+        );
+      }
+      return _http.postForm(Uri.parse(endpoint), <String, String>{
+        'token': refreshToken,
+        'token_type_hint': 'refresh_token',
+        'client_id': clientId,
+      });
+    });
   }
 
   /// A refresh failed without ending the session: a transient failure (status
   /// `0` for a transport failure, 5xx/429/408) or a 4xx that is not a
-  /// definitive rejection. The stored refresh token and any DPoP binding are
-  /// kept. A held session stays authenticated; any other state (a cold start)
+  /// definitive rejection (a rejected publishable key is `invalidConfig`).
+  /// The stored refresh token and any DPoP binding are kept. A held session stays authenticated; any other state (a cold start)
   /// settles on the typed error so the app is not left waiting.
   void _failRefreshKeepingSession(
     Completer<Session> completer, {
@@ -1371,10 +2096,21 @@ class RakomiAuth extends ChangeNotifier {
     final retryAfter = transient
         ? parseRetryAfter(retryAfterHeader, now)
         : null;
+    final configError = !transient && isApiKeyRejection(oauthError);
     final err = SdkError(
-      code: transient ? SdkErrorCode.networkError : SdkErrorCode.refreshFailed,
+      // A rejected publishable key is the app's configuration, not the session;
+      // the app reads the server's code (`api_key_over_plan_limit`, …).
+      code: transient
+          ? SdkErrorCode.networkError
+          : configError
+          ? SdkErrorCode.invalidConfig
+          : SdkErrorCode.refreshFailed,
       reason: transient ? SdkErrorReason.network : SdkErrorReason.unknown,
-      errorMessage: status == 0 ? 'network_failure' : 'http_$status',
+      errorMessage: status == 0
+          ? 'network_failure'
+          : configError
+          ? oauthError
+          : 'http_$status',
       httpStatus: status == 0 ? null : status,
       retryAfter: retryAfter,
     );
@@ -1393,13 +2129,23 @@ class RakomiAuth extends ChangeNotifier {
     completer.completeError(err);
   }
 
-  Future<void> _localSignOut() async {
+  Future<void> _localSignOut() {
+    final run = _clearLocalSession();
+    _localSignOutRunning = run;
+    return run.whenComplete(() {
+      if (identical(_localSignOutRunning, run)) _localSignOutRunning = null;
+    });
+  }
+
+  Future<void> _clearLocalSession() async {
+    _sessionEpoch++;
     _restorePending = false;
     _accessToken = null;
     _session = null;
     _user = null;
     await adapter.storageDelete(refreshTokenKey(tenantId));
     await adapter.storageDelete(oauthClientIdKey(tenantId));
+    await adapter.storageDelete(idTokenKey(tenantId));
     await adapter.storageDelete(userKey(tenantId));
     await adapter.storageDelete(sessionKey(tenantId));
     // sibling RakomiProvider mounts (other
@@ -1434,6 +2180,20 @@ class RakomiAuth extends ChangeNotifier {
   /// Internal seam — exposed to extensions (oauth, mfa). NOT part of the
   /// public surface.
   void setState(AuthState s) => _setState(s);
+
+  /// Internal seam — exposed to the oauth extension. NOT part of the public
+  /// surface. Whether the issuer's discovery document announces RFC 9207
+  /// `authorization_response_iss_parameter_supported: true`, so an
+  /// authorization response without `iss` is refused. `true` when the
+  /// document cannot be read: fail closed, a response then needs its `iss`.
+  Future<bool> issuerAnnouncesIssParameter() async {
+    try {
+      final metadata = await _issuerMetadata();
+      return metadata['authorization_response_iss_parameter_supported'] == true;
+    } catch (_) {
+      return true;
+    }
+  }
 
   void _setState(AuthState s) {
     _state = s;
@@ -1475,6 +2235,41 @@ class _NoRefreshToken implements Exception {
 /// body) for the common path, or a [DpopRefreshError] for the bound-path
 /// three-class taxonomy. `statusCode == 0` with no [dpopError] is a network
 /// failure on the Bearer branch.
+/// A 429 from a sign-in code or link request as a typed [SdkError]
+/// ([SdkErrorCode.rateLimited]). [SdkError.retryAfter] is the `Retry-After`
+/// header, else the problem body's `details.retryAfter` seconds; `null` when
+/// the server gave neither (no delay is invented).
+SdkError _rateLimitedError(http.Response response) {
+  var retryAfter = parseRetryAfter(
+    _headerOf(response, 'retry-after'),
+    DateTime.now(),
+  );
+  String? detail;
+  try {
+    final body = jsonDecode(response.body);
+    if (body is Map) {
+      final d = body['detail'];
+      if (d is String) detail = d;
+      final details = body['details'];
+      if (retryAfter == null && details is Map) {
+        final seconds = details['retryAfter'];
+        if (seconds is num && seconds.isFinite && seconds >= 0) {
+          retryAfter = Duration(milliseconds: (seconds * 1000).round());
+        }
+      }
+    }
+  } on FormatException {
+    // A body that is not JSON carries no hint; the header (if any) stands.
+  }
+  return SdkError(
+    code: SdkErrorCode.rateLimited,
+    reason: SdkErrorReason.network,
+    errorMessage: detail,
+    httpStatus: 429,
+    retryAfter: retryAfter,
+  );
+}
+
 /// Case-insensitive header lookup (RFC 9110 §5.1). `dart:io` lower-cases
 /// response header names; other clients need not.
 String? _headerOf(http.Response response, String lowerName) {
@@ -1495,6 +2290,7 @@ class _RefreshExchange {
     this.retryAfter,
     this.uncertainAfterStatus,
     this.networkFailure = false,
+    this.unusableAnswerRefreshToken,
   });
 
   final int statusCode;
@@ -1510,6 +2306,10 @@ class _RefreshExchange {
 
   /// `true` when no response arrived (a transport failure).
   final bool networkFailure;
+
+  /// The refresh token of a 2xx answer the SDK cannot use (no access token):
+  /// the server rotated to it, so it is ended once the session is cleared.
+  final String? unusableAnswerRefreshToken;
 }
 
 /// The status a refresh exchange carries when no response arrived.

@@ -1,0 +1,23 @@
+name: rakomi_quickstart
+description: "A minimal Flutter app that signs in with Rakomi."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.11.5
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Local SDK, by relative path — a breaking SDK change fails this app's
+  # build in the same commit (no version-range drift window).
+  rakomi_flutter:
+    path: ../..
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

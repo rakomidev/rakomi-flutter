@@ -130,3 +130,65 @@ Uri? discoveryOriginFor(String issuer, String? baseUrl) {
       host.endsWith('.rakomi.com');
   return platform ? base : null;
 }
+
+/// The discovery document of [issuer], tried in the same order as
+/// [resolveIssuerJwksUri]. Its `issuer` must equal [issuer]; every endpoint
+/// it names that the SDK may call (`revocation_endpoint`,
+/// `end_session_endpoint`) must be https (plain http only on localhost), or
+/// the document is refused whole. Throws [IssuerMismatchException] for a
+/// document of another issuer, a [FormatException] for an insecure endpoint,
+/// and the last transport error when no document could be read.
+Future<Map<String, Object?>> resolveIssuerMetadata(
+  String issuer,
+  http.Client client, {
+  Uri? discoveryOrigin,
+}) async {
+  Object? lastError;
+  for (final url in issuerDiscoveryUrls(
+    issuer,
+    discoveryOrigin: discoveryOrigin,
+  )) {
+    final http.Response response;
+    try {
+      response = await client.get(
+        url,
+        headers: const {'Accept': 'application/json'},
+      );
+    } catch (e) {
+      lastError = e;
+      continue;
+    }
+    if (response.statusCode == 404) continue;
+    if (response.statusCode != 200) {
+      lastError = http.ClientException(
+        'discovery fetch failed: ${response.statusCode}',
+        url,
+      );
+      continue;
+    }
+    final decoded = jsonDecode(response.body);
+    final doc = decoded is Map<String, Object?>
+        ? decoded
+        : const <String, Object?>{};
+    final docIssuer = doc['issuer'];
+    if (docIssuer is! String ||
+        stripTrailingSlash(docIssuer) != stripTrailingSlash(issuer)) {
+      throw IssuerMismatchException(
+        'discovery document issuer $docIssuer does not equal the expected issuer $issuer',
+      );
+    }
+    for (final name in const ['revocation_endpoint', 'end_session_endpoint']) {
+      final value = doc[name];
+      if (value == null) continue;
+      final parsed = value is String ? Uri.tryParse(value) : null;
+      if (parsed == null ||
+          !parsed.hasAuthority ||
+          !_isHttpsOrLocalhost(parsed)) {
+        throw FormatException('$name for $issuer must be an https URL');
+      }
+    }
+    return doc;
+  }
+  if (lastError != null) throw lastError;
+  throw FormatException('no discovery document found for issuer $issuer');
+}

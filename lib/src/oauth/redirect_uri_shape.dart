@@ -132,3 +132,37 @@ String? _privateUseSchemeError(String scheme, String host, String path) {
   }
   return null;
 }
+
+/// True iff [callback] has the scheme, host, port and path of [redirect]
+/// (scheme and host compared lower-case) and carries no user information.
+/// The query and fragment are the response and are not compared. The system
+/// browser matches a private-use callback on its scheme alone, so a redirect
+/// to another host or path of the same scheme is not this flow's answer.
+bool redirectMatches(Uri callback, Uri redirect) {
+  if (callback.userInfo.isNotEmpty) return false;
+  return callback.scheme.toLowerCase() == redirect.scheme.toLowerCase() &&
+      callback.host.toLowerCase() == redirect.host.toLowerCase() &&
+      callback.hasPort == redirect.hasPort &&
+      (!callback.hasPort || callback.port == redirect.port) &&
+      callback.path == redirect.path;
+}
+
+/// [redirectMatches] for the callback URL as the browser returned it: an
+/// authority carrying `@` (even an empty user information, which `Uri`
+/// drops) or a backslash is never this flow's answer, and an unparseable
+/// URL is not either. The React Native SDK reads the callback the same way.
+bool callbackMatches(String callback, Uri redirect) {
+  final colon = callback.indexOf(':');
+  if (colon > 0 && callback.startsWith('//', colon + 1)) {
+    final rest = callback.substring(colon + 3);
+    var end = rest.length;
+    for (final c in const ['/', '?', '#']) {
+      final i = rest.indexOf(c);
+      if (i >= 0 && i < end) end = i;
+    }
+    final authority = rest.substring(0, end);
+    if (authority.contains('@') || authority.contains(r'\')) return false;
+  }
+  final parsed = Uri.tryParse(callback);
+  return parsed != null && redirectMatches(parsed, redirect);
+}

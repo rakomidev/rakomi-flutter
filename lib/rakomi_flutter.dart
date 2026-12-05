@@ -45,6 +45,8 @@ export 'src/auth/errors.dart'
         SdkErrorReason,
         SdkErrorCodeWire,
         SdkErrorReasonWire;
+export 'src/auth/sign_out_result.dart'
+    show SignOutResult, ServerSessionEnd, BrowserSessionEnd;
 export 'src/auth/social_provider.dart' show SocialProvider, SocialProviderWire;
 export 'src/auth/user.dart' show User, Session;
 // Publisher-webhook receiver helpers. `verifyWebhook` is the
