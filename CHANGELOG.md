@@ -27,6 +27,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+API version: /v1
+
+## [0.5.0] - 2026-12-05
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.4 → 0.5 upgrade steps.
+
+### Added
+
+- `RakomiAuth.signOut({endBrowserSession})` returns a `SignOutResult` (`serverSession`:
+  `ServerSessionEnd.ended` / `notConfirmed` with `serverError` / `none`; `browserSession`:
+  `BrowserSessionEnd.ended` / `notRequested` / `notNeeded` / `notEnded` with `browserReason`).
+- RP-initiated logout (OpenID Connect RP-Initiated Logout 1.0): with
+  `preferEphemeralBrowserSession: false`, and on Android, where an ephemeral Custom Tab depends on
+  the browser, `signOut()` opens the issuer's `end_session_endpoint` with `client_id`,
+  `post_logout_redirect_uri`, a fresh `state` and, when the session holds an ID token,
+  `id_token_hint` (a session without one, such as one refreshed without an ID token, is ended
+  through `client_id`, OpenID Connect RP-Initiated Logout 1.0 §2), so the hosted login no longer
+  signs the user back in without a prompt. New `RakomiProvider(postLogoutRedirectUri:)` (default
+  `redirectUri`) and `RakomiAuth(endSessionTimeout:)` (default 30 s).
+- The ID token of a browser sign-in is verified (signature, issuer, `aud` = the client, `sub` =
+  the access token's) and kept as the logout hint; a token that fails fails the sign-in
+  (`id_token_verify_failed`) and the issued refresh token is revoked. The authorization request
+  asks for `scope=openid profile email`.
+- `RakomiNativeAdapter.ephemeralBrowserSessionGuaranteed` (default `false`; the default adapter
+  answers `true` on iOS and macOS).
+- `RakomiNativeAdapter.dismissSystemBrowser()` (default: does nothing), called when the logout
+  page has not returned within `endSessionTimeout`; the default adapter releases the pending
+  browser call (the browser plugin cannot close a sheet or tab already on screen).
+- `RakomiProvider(endSessionTimeout:)` (default 30 s), passed to `RakomiAuth`.
+- RFC 9207: when the issuer's discovery document announces
+  `authorization_response_iss_parameter_supported`, an authorization response without `iss` fails
+  the sign-in with `iss_missing` (an `iss` that is present was already checked).
+
+### Changed
+
+- `signInWithEmailOtp` and `signInWithMagicLink` report an HTTP 429 as `SdkError` with `code: SdkErrorCode.rateLimited`, `httpStatus: 429` and `retryAfter` (the `Retry-After` header, else the response body's `details.retryAfter` seconds; `null` when the server sends neither). **Breaking:** these calls reported a 429 as `SdkErrorCode.networkError`.
+
+- **Breaking:** `signOut()` returns `Future<SignOutResult>` and waits for the server end (it was
+  fire-and-forget). The revocation goes to the `revocation_endpoint` of the issuer's discovery
+  document, not `<apiBaseUrl>/oauth/revoke`; a transport failure, a 429 or a 5xx is retried twice
+  (a `Retry-After` up to five seconds is honoured), and an end it cannot confirm is reported.
+- **Breaking:** a claimed `https` `redirectUri` must name a dotted DNS name an app can claim, on
+  the default port: `localhost` and names below it, IP literals, single-label hosts, any explicit
+  port, user information and a backslash are refused with an `ArgumentError`.
+- The URL the browser returns must be the `redirectUri` the flow sent (scheme, host, port and
+  path); another one fails the sign-in with `callback_redirect_mismatch` before the state is
+  consumed.
+- `flutter_web_auth_2` lower bound `^5.1.0`.
+- The ID token's `azp` must be the client when `aud` names several parties, and whenever `azp` is
+  present.
+- **Breaking:** a claimed `https` `redirectUri` (and `postLogoutRedirectUri`) is read as written:
+  it must start with `https://` followed by the host, the host must be the ASCII form of the name
+  (an internationalised name is written as its `xn--` label), and an empty user information
+  (`https://@host/…`) is refused.
+- A browser callback whose authority carries `@` or a backslash is never the flow's answer
+  (`callback_redirect_mismatch`).
+- An `iss` in the authorization response is compared with the configured issuer ignoring one
+  trailing slash, like the issuer of the discovery document, and before an `error` in the response
+  is reported: an error from another issuer fails with `iss_mismatch`.
+
+### Fixed
+
+- A sign-in whose tokens fail verification no longer touches the live session: the session is
+  replaced only once the new tokens verified. Before, a refresh of the live session in flight was
+  treated as ended (its rotated tokens ended on the server, the consumed refresh token left in
+  storage), and the next refresh was a reuse that revoked every session of the user.
+  Only an explicit sign-out while the new tokens verify refuses the sign-in
+  (`session_ended_during_sign_in`); the previous session ending on its own refresh meanwhile
+  does not, and its local clear finishes before the new session is written (a clear that fails
+  does not fail the sign-in).
+
+- A refresh that never answered (a sign-out stopped waiting for it after `signOutRefreshWait`) is
+  no longer shared with the next session: that session's refresh sends its own request instead of
+  failing with `session_ended_during_refresh` or waiting forever, and its sign-out no longer waits
+  for the old refresh and reports `refresh_outcome_unknown`.
+
+- A refresh refused for the publishable key (`missing_api_key`, `invalid_api_key`,
+  `api_key_disabled`, `api_key_expired`, `api_key_over_plan_limit`, …) keeps the session and
+  fails with `invalidConfig`, `httpStatus` and the server's code as `errorMessage`; it no longer
+  ends the session as if the refresh token were revoked.
+
+- An unreadable discovery document fails closed for RFC 9207 (an authorization response then needs
+  its `iss`); a response with two `iss` values is refused (`iss_duplicate`); an ID token with an
+  explicit `azp: null` is refused, as in the other SDKs. A refresh is not retried after a sign-out
+  started.
+
+- `signOut()` waits at most `signOutRefreshWait` (10 s) for a refresh in flight; past it the end is
+  `notConfirmed` (`refresh_outcome_unknown`). A refresh answer that fails verification, cannot be
+  stored or throws after the session ended clears nothing, sets no error state and ends its tokens.
+  A sign-in that a sign-out overtakes while it verifies or stores its tokens publishes nothing and
+  ends the tokens it got.
+
+- A refresh answered after `signOut()` started no longer stores its rotated refresh token or
+  publishes `AuthStateAuthenticated`; the tokens the server rotated to are ended (revoked, or
+  `/v1/auth/logout` for a first-party session), and `signOut()` waits for that end, so
+  `SignOutResult.serverSession` is `ended` only when it was confirmed. No refresh starts while a
+  sign-out runs.
+
+- A refresh answer the SDK clears the session for (its access token fails verification, or a 2xx
+  carries no access token), on a cold-start restore too, now also ends that answer's tokens on the
+  server after the local clear: an OAuth client session revokes the rotated refresh token (or,
+  when the server did not rotate, the one presented), a first-party session calls
+  `/v1/auth/logout` with the answer's access token. Before, they stayed valid until they expired.
+  A sign-in answer whose access token fails verification, or that lacks a token, ends what it
+  carries the same way. A first-party 2xx without an access token cannot be ended (the logout
+  needs the access token); the session is cleared locally.
+
 ## [0.4.0] - 2026-12-03
 
 API version: /v1

@@ -91,6 +91,23 @@ abstract class RakomiNativeAdapter {
   /// of a sheet that never returns.
   bool get supportsHttpsCallback;
 
+  /// Whether [launchSystemBrowser] with `preferEphemeral: true` is sure to
+  /// keep no cookie of the hosted login. `true` for
+  /// `ASWebAuthenticationSession` (iOS, macOS). On Android an ephemeral
+  /// Custom Tab exists only in some browsers and versions, and the request
+  /// falls back to a tab that shares the browser's cookies; there
+  /// `RakomiAuth.signOut` also ends the browser login, as for a persistent
+  /// browser session. Defaults to `false` (the safe side) for a custom
+  /// adapter that does not say.
+  bool get ephemeralBrowserSessionGuaranteed => false;
+
+  /// Give up a [launchSystemBrowser] call that is still waiting: close the
+  /// browser where the platform allows it and release the pending callback.
+  /// `RakomiAuth.signOut` calls it when the logout page has not returned
+  /// within `endSessionTimeout`. Defaults to doing nothing for a custom
+  /// adapter that cannot close its browser.
+  Future<void> dismissSystemBrowser() async {}
+
   // --- Deep-link callback ingest --- //
 
   /// Stream of incoming deep links (warm). Emitted by `app_links` once the

@@ -9,6 +9,7 @@ analyzer:
     invalid_annotation_target: ignore
   exclude:
     - example/**
+    - examples/**
     - test/golden/**
     - '**/*.g.dart'
 

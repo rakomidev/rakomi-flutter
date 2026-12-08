@@ -62,7 +62,11 @@ class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
   Uri? capturedCallbackUri;
   bool? capturedPreferEphemeral;
   String? forcedCallbackQuery;
+  String? forcedCallbackBase;
   Object? forcedLaunchError;
+
+  /// Builds the callback query from the `state` sent, when set.
+  String Function(String state)? onCallbackQuery;
 
   @override
   Future<String> launchSystemBrowser(
@@ -75,8 +79,11 @@ class _RecordingBrowserAdapter extends FakeRakomiNativeAdapter {
     capturedPreferEphemeral = preferEphemeral;
     if (forcedLaunchError != null) throw forcedLaunchError!;
     final state = url.queryParameters['state']!;
-    final query = forcedCallbackQuery ?? 'code=auth_code_xyz&state=$state';
-    return '$callbackUri?$query';
+    final query =
+        forcedCallbackQuery ??
+        onCallbackQuery?.call(state) ??
+        'code=auth_code_xyz&state=$state';
+    return '${forcedCallbackBase ?? callbackUri}?$query';
   }
 }
 
@@ -142,8 +149,11 @@ _buildAuth({
   return (auth: auth, adapter: adapter, requests: requests);
 }
 
+// A trusted document names the configured issuer; without it the RFC 9207
+// check fails closed (a callback then needs its `iss`).
 http.Response _discoveryOk(String authorizationEndpoint) => http.Response(
   jsonEncode(<String, Object?>{
+    'issuer': _kIssuer,
     'authorization_endpoint': authorizationEndpoint,
   }),
   200,
@@ -318,6 +328,148 @@ void main() {
         expect(params['code_challenge'], isNotEmpty);
         expect(params['state'], isNotEmpty);
         expect(params['provider'], 'github');
+        // `openid` brings the ID token a later RP-initiated logout needs.
+        expect(params['scope'], 'openid profile email');
+      },
+    );
+  });
+
+  group('the callback must be the redirect URI the flow sent', () {
+    for (final base in <String>[
+      'com.example.app:/elsewhere',
+      'com.example.app://evil/callback',
+      'https://app.example.com/oauth/other',
+    ]) {
+      test('a callback at $base is refused before the code exchange', () async {
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        built.adapter.forcedCallbackBase = base;
+        final redirect = base.startsWith('https')
+            ? 'https://app.example.com/oauth/callback'
+            : 'com.example.app:/callback';
+        final state = await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: redirect,
+        );
+        expect(state, isA<AuthStateError>());
+        final error = (state as AuthStateError).error;
+        expect(error.errorMessage, 'callback_redirect_mismatch');
+        expect(error.reason, SdkErrorReason.oauthRedirectMismatch);
+        expect(
+          built.requests.where((r) => r.url.path == '/oauth/token'),
+          isEmpty,
+        );
+      });
+    }
+  });
+
+  // RFC 9207: the authorization response names its issuer.
+  group('the iss of the authorization response', () {
+    http.Response discovery({bool? announcesIss}) => http.Response(
+      jsonEncode(<String, Object?>{
+        'issuer': _kIssuer,
+        'authorization_endpoint': 'https://accounts.example.com/authorize',
+        'authorization_response_iss_parameter_supported': ?announcesIss,
+      }),
+      200,
+      headers: <String, String>{'content-type': 'application/json'},
+    );
+
+    Future<(AuthState, List<http.Request>)> signIn({
+      String? iss,
+      bool? announcesIss,
+      bool errorResponse = false,
+    }) async {
+      final built = _buildAuth(
+        apiBaseUrl: 'https://api.example.com',
+        clientId: 'oauth_client_test',
+        handlers: {
+          '/.well-known/openid-configuration': (r) =>
+              discovery(announcesIss: announcesIss),
+          '/oauth/token': (r) => _tokenOk(),
+        },
+      );
+      built.adapter.onCallbackQuery = (state) => <String>[
+        if (errorResponse) 'error=access_denied' else 'code=auth_code_xyz',
+        'state=$state',
+        if (iss != null) 'iss=${Uri.encodeQueryComponent(iss)}',
+      ].join('&');
+      final result = await performSocialSignIn(
+        built.auth,
+        SocialProvider.google,
+        redirectUri: _kRedirectUri,
+      );
+      return (result, built.requests);
+    }
+
+    List<http.Request> exchanges(List<http.Request> requests) =>
+        requests.where((r) => r.url.path == '/oauth/token').toList();
+
+    test('another issuer is refused before the code exchange', () async {
+      final (state, requests) = await signIn(iss: 'https://evil.example');
+      expect((state as AuthStateError).error.errorMessage, 'iss_mismatch');
+      expect(exchanges(requests), isEmpty);
+    });
+
+    test(
+      'the configured issuer (a trailing slash aside) is accepted',
+      () async {
+        final (state, _) = await signIn(iss: '$_kIssuer/', announcesIss: true);
+        expect(state, isA<AuthStateAuthenticated>());
+      },
+    );
+
+    test('an error response from another issuer is refused as such', () async {
+      final (state, _) = await signIn(
+        iss: 'https://evil.example',
+        errorResponse: true,
+      );
+      expect((state as AuthStateError).error.errorMessage, 'iss_mismatch');
+    });
+
+    test('two iss values are refused, whichever comes first', () async {
+      final built = _buildAuth(
+        apiBaseUrl: 'https://api.example.com',
+        clientId: 'oauth_client_test',
+        handlers: {
+          '/.well-known/openid-configuration': (r) => discovery(),
+          '/oauth/token': (r) => _tokenOk(),
+        },
+      );
+      built.adapter.onCallbackQuery = (state) => <String>[
+        'code=auth_code_xyz',
+        'state=$state',
+        'iss=${Uri.encodeQueryComponent(_kIssuer)}',
+        'iss=${Uri.encodeQueryComponent('https://evil.example')}',
+      ].join('&');
+      final state = await performSocialSignIn(
+        built.auth,
+        SocialProvider.google,
+        redirectUri: _kRedirectUri,
+      );
+      expect((state as AuthStateError).error.errorMessage, 'iss_duplicate');
+      expect(exchanges(built.requests), isEmpty);
+    });
+
+    test('a missing iss is refused when the issuer announces it', () async {
+      final (state, requests) = await signIn(announcesIss: true);
+      expect((state as AuthStateError).error.errorMessage, 'iss_missing');
+      expect(exchanges(requests), isEmpty);
+    });
+
+    test(
+      'a missing iss is accepted when the issuer does not announce it',
+      () async {
+        final (state, _) = await signIn(announcesIss: false);
+        expect(state, isA<AuthStateAuthenticated>());
       },
     );
   });
