@@ -27,7 +27,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-08
+
 API version: /v1
+
+First release of the 0.6 line on pub.dev: version 0.6.0 was never published, and 0.6.1 carries its changes.
+
+### Changed
+
+- `verifyEmailOtp` accepts a code of 6 or 10 digits; any other length is refused before any request
+  (`invalidCredentials`, `otp_format`). A wrong code of either length answers `otp_invalid` like any
+  wrong code. The `RakomiSignInForm` email-code field takes up to 10 digits; the authenticator (TOTP)
+  field stays at 6. Codes sent by email keep 6 digits.
+
+### Added
+
+- `RakomiSignInForm` offers the passwordless sign-in it promised: "Email me a sign-in code" sends a
+  six-digit code and shows the code entry (`verifyEmailOtp`); a request inside the server's resend
+  cooldown shows the entry for the code already sent and counts the resend button down from the
+  server's `retryAfter`; wrong, malformed and rate-limited codes each get their own message; a
+  second factor moves to the authenticator step. "Email me a sign-in link" appears when the provider
+  has a `magicLinkLandingUrl`. Social buttons name the provider by its brand ("Continue with
+  Google"), report the sign-in result to `onAuthenticated` and stay silent when the user closes the
+  browser.
+- `RakomiSignInForm` renders in English, Polish, German, French or Spanish: the new `locale`
+  parameter, else the app's `Localizations` language, else English. Fields are labelled, step titles
+  are headers, messages are live regions, code fields take focus, and an error colour below 4.5:1
+  against the theme's surface is replaced by one that reaches it (WCAG 2.1 AA).
+- `RakomiAuth.verifyMagicLink(token)` completes a sign-in link (`POST /v1/auth/magic-link/verify`):
+  `AuthStateAuthenticated`, or `mfaStepUpRequired` with the challenge id; an invalid, expired or
+  used link is `invalidCredentials` (`magic_link_invalid`); a link a mail scanner opened first is
+  `signInFailed` (`magic_link_resent`, a new link was sent). It completes only a link this device
+  asked for with `signInWithMagicLink` (remembered in secure storage, 15 minutes), for that address,
+  and never replaces a different signed-in account unless `confirmAccountSwitch` returns `true`;
+  a refusal is the new `SdkErrorCode.magicLinkRefused` (`MAGIC_LINK_REFUSED`) with reason
+  `notRequested`, `requestExpired`, `otherAccount` or `accountSwitchDeclined`, and a session the
+  server created for a refused link is ended (`POST /v1/auth/logout`).
+- `RakomiProvider(confirmAccountSwitch:)`, passed to `verifyMagicLink` for links that open the app.
+- A magic link answered with a second factor keeps its checks: `verifyMfaImpl` (new
+  `confirmAccountSwitch` parameter) keeps the session only for the requested address and never over
+  a different account, signed in or stored (a stored session whose restore failed counts).
+- `RakomiSignInForm` names a refused sign-in link (another address, another signed-in account, not
+  requested or expired).
+- `RakomiProvider(magicLinkLandingUrl:)`: the environment's magic-link landing URL, claimed by the
+  app as a Universal Link / App Link. A link to it that opens the app (cold or warm start) is
+  verified with `verifyMagicLink`, after the stored session was restored; other links are left
+  alone. Must be an absolute `https` URL on a dotted host without user information, query or
+  fragment.
+- `RakomiI18n` (the SDK's dictionaries, `RakomiI18n.load(locale)`) and `RakomiSignInFormStyle` are
+  exported.
+
+- `RakomiAuth.verifyEmailOtp(email:, code:)` completes the email-code sign-in that
+  `signInWithEmailOtp()` starts (`POST /v1/auth/email-otp/verify`); until now the SDK could send a
+  code but not sign in with it. It resolves to `AuthStateAuthenticated` once the tokens verify and
+  are stored, or to `mfaStepUpRequired` with the challenge id for `verifyMfaImpl`. A code that is
+  not six digits is refused before any request (`invalidCredentials`, `otp_format`); a wrong,
+  expired or spent code and a locked address answer `invalidCredentials` (`otp_invalid`); a 429 is
+  `rateLimited` with `retryAfter`; a 403 is `signInFailed` with the server's problem code.
+- `SdkErrorReason.resendCooldown` (wire `resend_cooldown`): `signInWithEmailOtp()` answered with
+  the server code `ratelimit/resend_cooldown` emits a `RATE_LIMITED` error with this reason when a
+  sign-in code was requested for the same address moments ago. No new code was sent and the one
+  already sent stays valid, so ask the user to enter it; `SdkError.retryAfter` is the time left
+  before a new one can be requested. The server used to answer such a request with a `200` as if a
+  new code had been sent. Any other 429 keeps `SdkErrorReason.network`.
+
+### Fixed
+
+- `signInWithEmailOtp` and `signInWithMagicLink` no longer throw on a transport failure (they
+  resolve to `networkError`), report a 403 as `signInFailed` with the server's problem code (was
+  `networkError`), and no longer resolve to the error of an earlier attempt after a request the
+  server accepted.
+- `RakomiI18n.load` no longer reads the dictionary through the asset bundle's string cache, which
+  left a later load (such as the next widget test) waiting forever.
+
+### Security
+
+- **Breaking:** a magic link is also bound on the server to the device that asked for it (login CSRF /
+  session swap). `signInWithMagicLink()` sends `device_binding`, the SHA-256 of a fresh device secret
+  (32 bytes from `Random.secure`) kept with the request record in secure storage, and `verifyMagicLink`
+  presents it as `device_secret`; the API refuses a request without the binding (400) and completes the
+  link only for that secret, so a link someone else asked for opens nowhere else. A request record
+  without a secret is no request (`magicLinkRefused`, `not_requested`). On Flutter Web the secret is
+  never stored: it is the HMAC-SHA-256 of a fresh per-request nonce under a non-extractable Web Crypto
+  key kept in IndexedDB (one per publishable key), derived again at verify, and the request record keeps
+  only the address, the time and the nonce; a link still opens in a new tab of the same browser. Without
+  IndexedDB or Web Crypto, `signInWithMagicLink()` sends nothing and resolves to `invalidConfig`
+  (`magic_link_device_key_unavailable`). iOS and Android keep the record in Keychain / Keystore. The environment needs its own
+  magic-link landing URL (a link that opens your app): without one the request answers 400
+  `auth/magic_link_landing_required` (`networkError`, `httpStatus` 400).
+- **Breaking:** the discovery document's `issuer` and the authorization response's `iss` are compared
+  with the configured `issuer` exactly (RFC 8414 §3.3, RFC 9207 §2.4); one trailing slash is no longer
+  tolerated. A document naming the issuer with a trailing slash is refused (`IssuerMismatchException`,
+  `discovery_untrusted` at sign-out), and so is a callback whose `iss` differs by one (`iss_mismatch`).
 
 ## [0.5.0] - 2026-12-05
 

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../auth/auth_controller.dart';
 import '../auth/auth_event.dart';
+import '../auth/user.dart';
 import '../internal/issuer_jwks.dart' show discoveryOriginFor;
 import '../internal/jwks_cache.dart';
 import '../internal/jwt_verify.dart'
@@ -54,6 +55,8 @@ class RakomiProvider extends StatefulWidget {
     this.requireBiometricUnlock = false,
     this.biometricPromptReason = kDefaultBiometricPromptReason,
     this.certificateFingerprints,
+    this.magicLinkLandingUrl,
+    this.confirmAccountSwitch,
   }) {
     assertValidIssuer(issuer);
     final base = apiBaseUrl ?? 'https://api.rakomi.com';
@@ -73,6 +76,13 @@ class RakomiProvider extends StatefulWidget {
           redirectUriShapeError(postLogout);
       if (reason != null) {
         throw ArgumentError.value(postLogout, 'postLogoutRedirectUri', reason);
+      }
+    }
+    final landing = magicLinkLandingUrl;
+    if (landing != null) {
+      final reason = magicLinkLandingUrlError(landing);
+      if (reason != null) {
+        throw ArgumentError.value(landing, 'magicLinkLandingUrl', reason);
       }
     }
     // The key set is the root of signature trust, so it gets the SAME
@@ -171,6 +181,27 @@ class RakomiProvider extends StatefulWidget {
   final String biometricPromptReason;
 
   final List<String>? certificateFingerprints;
+
+  /// The environment's magic-link landing URL (`magic_link_landing_url`),
+  /// claimed by this app as a Universal Link (iOS) / App Link (Android). A
+  /// sign-in link opens it as `{magicLinkLandingUrl}?token=…`; when such a
+  /// link opens the app, the provider completes the sign-in with
+  /// `RakomiAuth.verifyMagicLink` and the result arrives on
+  /// `authStateChanges`. It also turns on the "Email me a sign-in link"
+  /// option of `RakomiSignInForm`.
+  ///
+  /// Must be an absolute `https` URL on a dotted host (the server accepts
+  /// nothing else), without user information, query or fragment. Leave unset
+  /// when the app does not claim the landing URL: the form then offers no
+  /// sign-in link, since the app could not complete it.
+  final String? magicLinkLandingUrl;
+
+  /// Asked when a sign-in link that opened the app would replace a different
+  /// signed-in account (`to` is the link's user). Return `true` to switch;
+  /// without it, or on `false`, the link is refused
+  /// (`SdkErrorCode.magicLinkRefused`, `account_switch_declined`) and the
+  /// session it created is ended.
+  final Future<bool> Function(User to)? confirmAccountSwitch;
   final Widget child;
 
   static bool _validBaseUrl(String url) {
@@ -288,15 +319,26 @@ class _RakomiProviderState extends State<RakomiProvider> {
       auth.refreshIfNeededOnResume();
     });
 
-    _deepLinkHandler = DeepLinkOAuthHandler(adapter: adapter, auth: auth);
+    final landing = widget.magicLinkLandingUrl;
+    _deepLinkHandler = DeepLinkOAuthHandler(
+      adapter: adapter,
+      auth: auth,
+      magicLinkLandingUrl: landing == null ? null : Uri.parse(landing),
+      confirmAccountSwitch: widget.confirmAccountSwitch,
+    );
     await _deepLinkHandler!.start();
 
     setState(() {
       _auth = auth;
     });
 
-    // Non-blocking hydration via microtask.
-    Future.microtask(auth.hydrate);
+    // Non-blocking hydration via microtask. Sign-in links that arrived
+    // meanwhile are verified after it, so hydration cannot overwrite them.
+    final handler = _deepLinkHandler!;
+    Future.microtask(() async {
+      await auth.hydrate();
+      await handler.ready();
+    });
   }
 
   Future<void> _freshInstallSweep(

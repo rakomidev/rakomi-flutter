@@ -586,6 +586,24 @@ void main() {
       },
     );
 
+    test('should-FAIL: a discovery document naming the issuer with a trailing '
+        'slash is refused (RFC 8414 §3.3)', () async {
+      final h = _build(
+        discovery: () => <String, Object?>{
+          'issuer': '$_kApiBase/',
+          'revocation_endpoint': '$_kApiBase/oauth/revoke',
+        },
+      );
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+      final result = await h.auth.signOut();
+
+      expect(result.serverSession, ServerSessionEnd.notConfirmed);
+      expect(result.serverError?.errorMessage, 'discovery_untrusted');
+      expect(h.to('/oauth/revoke'), isEmpty);
+      h.auth.dispose();
+    });
+
     test('a plain http revocation_endpoint is refused, never called', () async {
       final h = _build(
         discovery: () => <String, Object?>{

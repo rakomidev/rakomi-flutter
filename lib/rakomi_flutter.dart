@@ -49,6 +49,7 @@ export 'src/auth/sign_out_result.dart'
     show SignOutResult, ServerSessionEnd, BrowserSessionEnd;
 export 'src/auth/social_provider.dart' show SocialProvider, SocialProviderWire;
 export 'src/auth/user.dart' show User, Session;
+export 'src/internal/i18n.dart' show RakomiI18n;
 // Publisher-webhook receiver helpers. `verifyWebhook` is the
 // raw generic; `verifyPublisherWebhook` is the recommended publisher entry point.
 export 'src/internal/webhook_verify.dart'
@@ -87,5 +88,6 @@ export 'src/widgets/auth_gate.dart' show RakomiAuthGate;
 // Widgets
 export 'src/widgets/provider.dart' show RakomiProvider;
 export 'src/widgets/sign_in_button.dart' show RakomiSignInButton;
-export 'src/widgets/sign_in_form.dart' show RakomiSignInForm;
+export 'src/widgets/sign_in_form.dart'
+    show RakomiSignInForm, RakomiSignInFormStyle;
 export 'src/widgets/user_avatar.dart' show RakomiUserAvatar;

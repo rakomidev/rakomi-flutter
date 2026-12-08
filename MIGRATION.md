@@ -2,6 +2,39 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.5 → 0.6
+
+Update the dependency to `rakomi_flutter: 0.6.1` (exact pin on the 0.x line).
+
+### A sign-in link opens only on the device that asked for it
+
+`signInWithMagicLink()` now binds the request to a secret kept on the requesting device, and
+`verifyMagicLink(token)` completes a link only on that device, for the address that asked, within
+15 minutes. Any other link resolves to the new `SdkErrorCode.magicLinkRefused`
+(`MAGIC_LINK_REFUSED`) with reason `notRequested`, `requestExpired`, `otherAccount` or
+`accountSwitchDeclined`; handle it where you handle other sign-in errors.
+
+- Set `RakomiProvider(magicLinkLandingUrl:)` to your environment's magic-link landing URL and claim
+  it as a Universal Link / App Link. Without a landing URL the request answers 400
+  `auth/magic_link_landing_required`.
+- Pass `RakomiProvider(confirmAccountSwitch:)` if a link may sign in a user other than the one
+  signed in; without it, or when it does not return `true`, such a link is refused
+  (`accountSwitchDeclined`). A link that signs in an address other than the requested one is always
+  refused (`otherAccount`).
+- On Flutter Web the browser needs IndexedDB and Web Crypto; without them `signInWithMagicLink()`
+  resolves to `invalidConfig` (`magic_link_device_key_unavailable`).
+
+### The issuer is compared exactly
+
+The discovery document's `issuer` and the authorization response's `iss` must equal the configured
+`issuer` character for character; a trailing slash on one side is no longer accepted. Configure
+`issuer` exactly as your discovery document names it.
+
+### Email codes of 6 or 10 digits
+
+`verifyEmailOtp` accepts a code of 6 or 10 digits and refuses any other length before a request
+(`invalidCredentials`, `otp_format`). No change is needed unless your app checks the length itself.
+
 ## 0.4 → 0.5
 
 Update the dependency to `rakomi_flutter: 0.5.0` (exact pin on the 0.x line).

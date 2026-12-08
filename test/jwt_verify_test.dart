@@ -199,6 +199,54 @@ void main() {
       );
     });
 
+    group('aud and exp required, iss exact', () {
+      Map<String, Object?> claims(DateTime now) => <String, Object?>{
+        'iss': 'https://api.rakomi.test',
+        'aud': 'pk_test_demo',
+        'sub': 'u',
+        'iat': now.millisecondsSinceEpoch ~/ 1000,
+        'exp':
+            now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/ 1000,
+      };
+
+      JwtVerifyResult verifyClaims(Map<String, Object?> c, DateTime now) =>
+          verifier.verify(
+            token: sign(c),
+            jwks: <String, VerificationKey>{'k1': publicKey},
+            now: now,
+          );
+
+      test('a token without aud is refused', () {
+        final now = DateTime.now().toUtc();
+        final r = verifyClaims(claims(now)..remove('aud'), now);
+        expect(
+          (r as JwtVerifyError).reason,
+          equals(JwtVerifyErrorReason.audienceMismatch),
+        );
+      });
+
+      test('a token without exp is refused', () {
+        final now = DateTime.now().toUtc();
+        final r = verifyClaims(claims(now)..remove('exp'), now);
+        expect(
+          (r as JwtVerifyError).reason,
+          equals(JwtVerifyErrorReason.expired),
+        );
+      });
+
+      test('an iss differing by a trailing slash is refused', () {
+        final now = DateTime.now().toUtc();
+        final r = verifyClaims(
+          claims(now)..['iss'] = 'https://api.rakomi.test/',
+          now,
+        );
+        expect(
+          (r as JwtVerifyError).reason,
+          equals(JwtVerifyErrorReason.issuerMismatch),
+        );
+      });
+    });
+
     test('kid_miss returned when JWKS lacks the kid', () {
       final now = DateTime.now().toUtc();
       final token = sign(<String, Object?>{

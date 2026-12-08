@@ -419,13 +419,20 @@ void main() {
       expect(exchanges(requests), isEmpty);
     });
 
-    test(
-      'the configured issuer (a trailing slash aside) is accepted',
-      () async {
-        final (state, _) = await signIn(iss: '$_kIssuer/', announcesIss: true);
-        expect(state, isA<AuthStateAuthenticated>());
-      },
-    );
+    test('the configured issuer is accepted', () async {
+      final (state, _) = await signIn(iss: _kIssuer, announcesIss: true);
+      expect(state, isA<AuthStateAuthenticated>());
+    });
+
+    test('should-FAIL: the issuer with a trailing slash is another issuer '
+        '(RFC 9207 §2.4 simple string comparison)', () async {
+      final (state, requests) = await signIn(
+        iss: '$_kIssuer/',
+        announcesIss: true,
+      );
+      expect((state as AuthStateError).error.errorMessage, 'iss_mismatch');
+      expect(exchanges(requests), isEmpty);
+    });
 
     test('an error response from another issuer is refused as such', () async {
       final (state, _) = await signIn(

@@ -9,7 +9,6 @@ import '../auth/auth_state.dart';
 import '../auth/errors.dart';
 import '../auth/social_provider.dart';
 import '../internal/http_client.dart';
-import '../internal/jwt_verify.dart' show stripTrailingSlash;
 import '../internal/version.dart';
 import 'oauth_state.dart';
 import 'redirect_uri_shape.dart';
@@ -212,9 +211,8 @@ extension RakomiOAuthFlow on RakomiAuth {
       // Two `iss` values: which one the response means is not decidable.
       issError = 'iss_duplicate';
     } else if (iss != null) {
-      issError = stripTrailingSlash(iss) == stripTrailingSlash(issuer)
-          ? null
-          : 'iss_mismatch';
+      // RFC 9207 §2.4: simple string comparison, no normalisation.
+      issError = iss == issuer ? null : 'iss_mismatch';
     } else {
       issError = await issuerAnnouncesIssParameter() ? 'iss_missing' : null;
     }

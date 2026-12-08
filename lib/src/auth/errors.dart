@@ -30,6 +30,11 @@ enum SdkErrorCode {
   invalidCredentials,
   mfaStepUpRequired,
   mfaStepUpUnavailable,
+  // A magic link was not used to sign in (mirrors the JS SDKs'
+  // `MAGIC_LINK_REFUSED`); the reason says why: [SdkErrorReason.notRequested],
+  // [SdkErrorReason.requestExpired], [SdkErrorReason.otherAccount] or
+  // [SdkErrorReason.accountSwitchDeclined]. Ask for a new link.
+  magicLinkRefused,
   unknown,
 }
 
@@ -63,6 +68,22 @@ enum SdkErrorReason {
   // Surfaced when a configured cert pin does not match the peer certificate
   // SHA-256 fingerprint observed at TLS handshake time.
   certPinMismatch,
+  // Sign-in code request reasons (mirrors the React Native SDK's
+  // `RATE_LIMITED.reason`). With [SdkErrorCode.rateLimited]: a sign-in code
+  // was requested for the same address moments ago (server code
+  // `ratelimit/resend_cooldown`). No new code was sent and the one already
+  // sent stays valid, so ask the user to enter it; [SdkError.retryAfter] is
+  // the time left before a new one can be requested.
+  resendCooldown,
+  // Magic-link refusal reasons (with [SdkErrorCode.magicLinkRefused]; the
+  // JS SDKs' `MAGIC_LINK_REFUSED.reason`): this device did not ask for the
+  // link; it asked too long ago; the link is for another address than the
+  // one asked for; it would replace a different signed-in account and the app
+  // did not confirm.
+  notRequested,
+  requestExpired,
+  otherAccount,
+  accountSwitchDeclined,
   // Generic
   network,
   unknown,
@@ -105,6 +126,16 @@ extension SdkErrorReasonWire on SdkErrorReason {
         return 'refresh_network';
       case SdkErrorReason.certPinMismatch:
         return 'cert_pin_mismatch';
+      case SdkErrorReason.resendCooldown:
+        return 'resend_cooldown';
+      case SdkErrorReason.notRequested:
+        return 'not_requested';
+      case SdkErrorReason.requestExpired:
+        return 'request_expired';
+      case SdkErrorReason.otherAccount:
+        return 'other_account';
+      case SdkErrorReason.accountSwitchDeclined:
+        return 'account_switch_declined';
       case SdkErrorReason.network:
         return 'network';
       case SdkErrorReason.unknown:
@@ -147,6 +178,8 @@ extension SdkErrorCodeWire on SdkErrorCode {
         return 'MFA_STEP_UP_REQUIRED';
       case SdkErrorCode.mfaStepUpUnavailable:
         return 'MFA_STEP_UP_UNAVAILABLE';
+      case SdkErrorCode.magicLinkRefused:
+        return 'MAGIC_LINK_REFUSED';
       case SdkErrorCode.unknown:
         return 'UNKNOWN';
     }
@@ -179,7 +212,9 @@ class SdkError {
 
   /// The server's `Retry-After` (RFC 9110 §10.2.3), when it sent one. Set on
   /// a transient refresh failure; the SDK sends no further refresh before it
-  /// has elapsed (capped at two minutes).
+  /// has elapsed (capped at two minutes). Also set on a [SdkErrorCode.rateLimited]
+  /// sign-in code or link request (the header, else the problem body's
+  /// `details.retryAfter`).
   final Duration? retryAfter;
 
   /// JWT-shape redaction regex.
