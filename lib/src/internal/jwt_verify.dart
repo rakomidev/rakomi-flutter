@@ -36,11 +36,9 @@ const int _maxClockSkewMs = 5 * 60 * 1000;
 /// does not vary with the configured issuer.
 const String kRakomiPlatformAudienceDefault = 'https://api.rakomi.com';
 
-/// Normalizes a single trailing slash away so `https://host/env` and
-/// `https://host/env/` compare equal — the ONE leniency this comparison
-/// allows, never a prefix/suffix match. Mirrors the RFC 8414 §3.3
-/// issuer-trust comparison `@rakomi/sdk-core`'s discovery client applies to a
-/// fetched discovery document's `issuer` field.
+/// Drops a single trailing slash. Used only to build discovery URLs from an
+/// issuer; never applied to an issuer value that is compared (RFC 8414 §3.3,
+/// RFC 9207 §2.4: a trailing slash names another issuer).
 String stripTrailingSlash(String value) =>
     value.endsWith('/') ? value.substring(0, value.length - 1) : value;
 

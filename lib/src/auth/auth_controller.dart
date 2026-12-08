@@ -10,10 +10,12 @@ import '../internal/issuer_jwks.dart'
     show IssuerMismatchException, discoveryOriginFor, resolveIssuerMetadata;
 import '../internal/jwks_cache.dart';
 import '../internal/jwt_verify.dart';
+import '../internal/magic_link_device_secrets.dart';
 import '../internal/storage_keys.dart';
 import '../internal/version.dart';
 import '../native/adapter.dart';
-import '../oauth/pkce.dart' show constantTimeStringEquals, randomState;
+import '../oauth/pkce.dart'
+    show constantTimeStringEquals, generateVerifier, randomState, s256Challenge;
 import '../oauth/redirect_uri_shape.dart' show callbackMatches;
 import 'auth_event.dart';
 import 'auth_state.dart';
@@ -806,44 +808,556 @@ class RakomiAuth extends ChangeNotifier {
     );
   }
 
+  /// Send a sign-in link to [email] (`POST /v1/auth/magic-link`). Complete it
+  /// with [verifyMagicLink] when the link opens the app.
+  ///
+  /// Resolves to the current state once the server accepted the request (an
+  /// error state left by an earlier attempt becomes
+  /// [AuthStateUnauthenticated]: this request succeeded). A 429 is
+  /// [SdkErrorCode.rateLimited] with [SdkError.retryAfter]; a 403 is
+  /// [SdkErrorCode.signInFailed] with the server's problem code as
+  /// `errorMessage` (for example `sso/login_enforced`); a transport failure
+  /// or any other status is [SdkErrorCode.networkError]. Never throws.
+  ///
+  /// An accepted request is remembered in secure storage, per tenant (the
+  /// address, the time and the request's device secret on iOS and Android;
+  /// on the web the address, the time and a nonce, never the secret — see
+  /// below; never a token):
+  /// [verifyMagicLink] completes only a link this device asked for, for that
+  /// address, within [magicLinkRequestLifetime]. Secure storage rather than
+  /// memory, so a link that cold-starts the app can still be completed.
+  ///
+  /// The link is also bound on the server (register row
+  /// magic-link-server-side-device-binding): the request sends
+  /// `device_binding`, the base64url SHA-256 of a fresh device secret (32
+  /// bytes from `Random.secure`), and [verifyMagicLink] presents the secret as
+  /// `device_secret`; the server completes the link only for that secret. On
+  /// the web the secret is never stored: it is the HMAC-SHA-256 of a fresh
+  /// nonce under a non-extractable Web Crypto key kept in IndexedDB (one per
+  /// publishable key), derived again at verify, so a link still opens in a new
+  /// tab of the same browser; without IndexedDB or Web Crypto the request
+  /// fails closed with [SdkErrorCode.invalidConfig]
+  /// (`magic_link_device_key_unavailable`) and nothing is sent. A
+  /// new request replaces the pending one. The environment needs its own
+  /// magic-link landing URL (a link that opens this app); without one the
+  /// request answers 400 `auth/magic_link_landing_required`, reported as
+  /// [SdkErrorCode.networkError] with `httpStatus` 400.
   Future<AuthState> signInWithMagicLink(String email) async {
+    _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
+    final derived = magicLinkDeviceSecrets();
+    final String secret;
+    String? nonce;
+    if (derived == null) {
+      secret = generateVerifier();
+    } else {
+      // Web: the secret is derived under this browser's device key and never
+      // stored; without a usable key no request is sent.
+      try {
+        final d = await derived.create(publishableKey);
+        secret = d.secret;
+        nonce = d.nonce;
+      } on MagicLinkDeviceKeyUnavailable {
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.invalidConfig,
+            reason: SdkErrorReason.unknown,
+            errorMessage: 'magic_link_device_key_unavailable',
+          ),
+        );
+      }
+    }
     // Path is `/v1/auth/magic-link` — the API has no `/send` suffix (that
     // shape belongs to the dashboard-only `/v1/auth/dashboard/magic-link`,
     // a different, noAuth()-guarded route this SDK never calls).
-    final r = await _http.postJson(
-      Uri.parse('$apiBaseUrl/v1/auth/magic-link'),
-      <String, Object?>{'email': email},
-      headers: _apiKeyHeaders(),
+    final state = await _requestSignInMail(
+      '/v1/auth/magic-link',
+      email,
+      extra: <String, Object?>{'device_binding': s256Challenge(secret)},
     );
-    if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
-    if (r.statusCode != 200 && r.statusCode != 202) {
+    if (state is! AuthStateError) {
+      await _keepMagicLinkRequest(email, secret, nonce: nonce);
+    }
+    return state;
+  }
+
+  /// Keeps the request record: with [nonce] (web) the nonce instead of the
+  /// secret, which is derived again from it at verify.
+  Future<void> _keepMagicLinkRequest(
+    String email,
+    String secret, {
+    String? nonce,
+  }) async {
+    try {
+      await adapter.storageWrite(
+        magicLinkPendingKey(tenantId),
+        jsonEncode(<String, Object?>{
+          'email': _normalizeEmail(email),
+          'at': DateTime.now().millisecondsSinceEpoch,
+          if (nonce != null) 'nonce': nonce else 'secret': secret,
+        }),
+      );
+    } catch (_) {
+      // Not remembered: the link cannot be completed on this device, which
+      // fails closed (verifyMagicLink refuses it as not_requested).
+    }
+  }
+
+  /// How long after [signInWithMagicLink] a link may still be completed on
+  /// this device (the JS SDKs' `MAGIC_LINK_PENDING_MAX_AGE_MS`). The
+  /// server's own link lifetime (10 minutes by default) still applies.
+  static const Duration magicLinkRequestLifetime = Duration(minutes: 15);
+
+  static String _normalizeEmail(String email) => email.trim().toLowerCase();
+
+  /// base64url of 32 bytes, no padding: the shape of a device secret.
+  static final RegExp _deviceSecretShape = RegExp(r'^[A-Za-z0-9_-]{43}$');
+
+  /// The sign-in link request this device made: its address, its device
+  /// secret, and whether it is older than [magicLinkRequestLifetime]; `null`
+  /// when there is none (a record without a well-formed secret is none).
+  /// On the web the secret is derived again from the record's nonce under
+  /// this browser's device key; a record that holds a secret there (written
+  /// before the secret was derived) is removed and is none.
+  Future<({String email, String secret, String? nonce, bool expired})?>
+  _magicLinkRequest() async {
+    try {
+      final raw = await adapter.storageRead(magicLinkPendingKey(tenantId));
+      if (raw == null) return null;
+      final record = jsonDecode(raw);
+      if (record is Map) {
+        final email = record['email'];
+        final at = record['at'];
+        final derived = magicLinkDeviceSecrets();
+        final nonce = derived == null ? null : record['nonce'];
+        if (derived != null && record.containsKey('secret')) {
+          await _forgetMagicLinkRequest();
+          return null;
+        }
+        final secret = derived == null
+            ? record['secret']
+            : nonce is String
+            ? await derived.recompute(publishableKey, nonce)
+            : null;
+        if (email is String &&
+            email.isNotEmpty &&
+            at is int &&
+            secret is String &&
+            _deviceSecretShape.hasMatch(secret)) {
+          final age = DateTime.now().difference(
+            DateTime.fromMillisecondsSinceEpoch(at),
+          );
+          return (
+            email: email,
+            secret: secret,
+            nonce: nonce is String ? nonce : null,
+            expired: age.isNegative || age > magicLinkRequestLifetime,
+          );
+        }
+      }
+    } catch (_) {
+      // Unreadable: no request.
+    }
+    return null;
+  }
+
+  static SdkError _magicLinkRefused(SdkErrorReason reason) => SdkError(
+    code: SdkErrorCode.magicLinkRefused,
+    reason: reason,
+    errorMessage: reason.wire,
+  );
+
+  /// The request record of a magic link answered with a second-factor
+  /// challenge, keyed by that challenge (memory only).
+  ({String challenge, String email})? _magicLinkMfaBinding;
+
+  /// Internal seam for the MFA extension — NOT part of the public surface.
+  /// The address a magic link was requested for when [challengeId] is that
+  /// link's second-factor challenge, else `null`.
+  String? magicLinkEmailForChallenge(String challengeId) {
+    final b = _magicLinkMfaBinding;
+    return b != null && constantTimeStringEquals(b.challenge, challengeId)
+        ? b.email
+        : null;
+  }
+
+  /// Internal seam for the MFA extension — NOT part of the public surface.
+  void forgetMagicLinkChallenge() => _magicLinkMfaBinding = null;
+
+  /// The id of the account signed in on this device: the live session's
+  /// user, else a stored session (one whose restore failed or has not
+  /// finished still counts; an unreadable one is an unknown account, `''`),
+  /// else `null`.
+  Future<String?> _signedInUserId() async {
+    if (_state is AuthStateAuthenticated && _user != null) return _user!.id;
+    try {
+      if (await adapter.storageRead(refreshTokenKey(tenantId)) == null) {
+        return null;
+      }
+      final snapshot = await adapter.storageRead(userKey(tenantId));
+      if (snapshot == null) return '';
+      return User.fromJson(jsonDecode(snapshot) as Map<String, Object?>).id;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _forgetMagicLinkRequest() async {
+    try {
+      await adapter.storageDelete(magicLinkPendingKey(tenantId));
+    } catch (_) {
+      // Expires on its own.
+    }
+  }
+
+  /// A refusal made on this device before or instead of a session: reported
+  /// to the caller and on `events`, without touching the current state (a
+  /// link nobody asked for must not disturb the session that is there).
+  AuthStateError _refuse(SdkError error) {
+    _emit(
+      AuthEventType.signInFailed,
+      AuthEventSeverity.security,
+      errorMessage: error.toString(),
+    );
+    return AuthStateError(error);
+  }
+
+  /// Send a six-digit sign-in code to [email] (`POST /v1/auth/email-otp`).
+  /// Complete it with [verifyEmailOtp].
+  ///
+  /// Answers like [signInWithMagicLink]. A 429 with the server code
+  /// `ratelimit/resend_cooldown` carries [SdkErrorReason.resendCooldown]: a
+  /// code was sent to that address moments ago and is still valid.
+  Future<AuthState> signInWithEmailOtp(String email) {
+    _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
+    // Path is `/v1/auth/email-otp` — no `/send` suffix.
+    return _requestSignInMail('/v1/auth/email-otp', email);
+  }
+
+  Future<AuthState> _requestSignInMail(
+    String path,
+    String email, {
+    Map<String, Object?> extra = const <String, Object?>{},
+  }) async {
+    try {
+      final r = await _http.postJson(
+        Uri.parse('$apiBaseUrl$path'),
+        <String, Object?>{'email': email, ...extra},
+        headers: _apiKeyHeaders(),
+      );
+      _captureClockSkew(r);
+      if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
+      if (r.statusCode == 403) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.signInFailed,
+            reason: SdkErrorReason.unknown,
+            errorMessage: _problemCodeOf(r),
+            httpStatus: 403,
+          ),
+        );
+      }
+      if (r.statusCode != 200 && r.statusCode != 202) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.networkError,
+            reason: SdkErrorReason.network,
+            httpStatus: r.statusCode,
+          ),
+        );
+      }
+    } catch (e) {
       return _emitErrorState(
-        const SdkError(
+        SdkError(
           code: SdkErrorCode.networkError,
           reason: SdkErrorReason.network,
+          errorMessage: '$e',
         ),
       );
     }
+    // The request succeeded, so an error left by an earlier attempt no
+    // longer describes the flow; a live session stays as it is.
+    if (_state is AuthStateError) _setState(const AuthStateUnauthenticated());
     return _state;
   }
 
-  Future<AuthState> signInWithEmailOtp(String email) async {
-    // Path is `/v1/auth/email-otp` — no `/send` suffix.
-    final r = await _http.postJson(
-      Uri.parse('$apiBaseUrl/v1/auth/email-otp'),
-      <String, Object?>{'email': email},
-      headers: _apiKeyHeaders(),
-    );
-    if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
-    if (r.statusCode != 200 && r.statusCode != 202) {
-      return _emitErrorState(
+  /// Sign in with the token of a link [signInWithMagicLink] sent
+  /// (`POST /v1/auth/magic-link/verify`).
+  ///
+  /// The link opens `{magic_link_landing_url}?token=…` (the environment's
+  /// magic-link landing URL). An app that claims that `https` URL as a
+  /// Universal Link / App Link and names it as
+  /// `RakomiProvider(magicLinkLandingUrl:)` gets this call made for it when
+  /// the link opens the app; call it yourself with the `token` query
+  /// parameter otherwise.
+  ///
+  /// Answers like [verifyEmailOtp]: [AuthStateAuthenticated] once the tokens
+  /// verified and were stored (also `mfa_setup_required`, which carries
+  /// tokens for the grace period); an account with a second factor resolves
+  /// to [SdkErrorCode.mfaStepUpRequired] whose `errorMessage` is the
+  /// challenge id for `verifyMfaImpl`.
+  ///
+  /// **Bound to this device's request (login CSRF / session swap)**, as in
+  /// the JS SDKs. Refusals are [SdkErrorCode.magicLinkRefused] and leave the
+  /// current state as it is:
+  /// - before any request: [SdkErrorReason.notRequested] when this device did
+  ///   not ask for a link with [signInWithMagicLink];
+  ///   [SdkErrorReason.requestExpired] when it asked more than
+  ///   [magicLinkRequestLifetime] ago;
+  /// - after the server answered with tokens: [SdkErrorReason.otherAccount]
+  ///   when the access token's email is not the requested address;
+  ///   [SdkErrorReason.accountSwitchDeclined] when a different user is signed
+  ///   in and [confirmAccountSwitch] did not return `true`. The session the
+  ///   server created is then ended (`POST /v1/auth/logout`), never stored.
+  ///
+  /// A second-factor answer moves the request to that challenge:
+  /// `verifyMfaImpl` applies the same checks to the session after the second
+  /// factor (with its own `confirmAccountSwitch`). The request is used once —
+  /// by a stored session, or by a refusal after the second factor; a failed
+  /// second factor keeps it for another try. A `link_resent` answer restarts
+  /// its clock. An `oauth_code` answer is
+  /// refused as [SdkErrorReason.notRequested] (this SDK never sends OAuth
+  /// parameters).
+  ///
+  /// Errors: an empty token is refused before any request, and an invalid,
+  /// expired or already used link answers 401 — both
+  /// [SdkErrorCode.invalidCredentials] with `magic_link_invalid`; when a mail
+  /// scanner opened the link first, the server sends a new link and this
+  /// resolves to [SdkErrorCode.signInFailed] with `magic_link_resent` (ask
+  /// the user to open the newest mail); a 429 is [SdkErrorCode.rateLimited]
+  /// with [SdkError.retryAfter]; a 403 is [SdkErrorCode.signInFailed] with
+  /// the server's problem code (for example `auth/user_blocked`). Never
+  /// throws.
+  Future<AuthState> verifyMagicLink(
+    String token, {
+    Future<bool> Function(User to)? confirmAccountSwitch,
+  }) async {
+    _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
+    if (token.isEmpty) {
+      return _refuse(
         const SdkError(
-          code: SdkErrorCode.networkError,
-          reason: SdkErrorReason.network,
+          code: SdkErrorCode.invalidCredentials,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'magic_link_invalid',
         ),
       );
     }
-    return _state;
+    final request = await _magicLinkRequest();
+    if (request == null) {
+      return _refuse(_magicLinkRefused(SdkErrorReason.notRequested));
+    }
+    if (request.expired) {
+      return _refuse(_magicLinkRefused(SdkErrorReason.requestExpired));
+    }
+    final requested = request.email;
+    try {
+      final r = await _http.postJson(
+        Uri.parse('$apiBaseUrl/v1/auth/magic-link/verify'),
+        // The secret of the request: the server completes the link only for it.
+        <String, Object?>{'token': token, 'device_secret': request.secret},
+        headers: _apiKeyHeaders(),
+      );
+      _captureClockSkew(r);
+      if (r.statusCode == 401) {
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.invalidCredentials,
+            reason: SdkErrorReason.unknown,
+            errorMessage: 'magic_link_invalid',
+            httpStatus: 401,
+          ),
+        );
+      }
+      if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
+      if (r.statusCode == 403) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.signInFailed,
+            reason: SdkErrorReason.unknown,
+            errorMessage: _problemCodeOf(r),
+            httpStatus: 403,
+          ),
+        );
+      }
+      if (r.statusCode != 200) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.networkError,
+            reason: SdkErrorReason.network,
+            httpStatus: r.statusCode,
+          ),
+        );
+      }
+      final body = decodeJsonBody(r);
+      final nextStep = body['next_step'];
+      if (nextStep == 'mfa_verify') {
+        // The second factor comes first: the request record moves to the
+        // challenge (memory only), and verifyMfaImpl applies the same address
+        // and account-switch checks to the session it produces.
+        final challenge = body['mfa_challenge_token'];
+        _magicLinkMfaBinding = challenge is String
+            ? (challenge: challenge, email: requested)
+            : null;
+        await _forgetMagicLinkRequest();
+        _emit(AuthEventType.componentStepChanged, AuthEventSeverity.info);
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.mfaStepUpRequired,
+            reason: SdkErrorReason.unknown,
+            errorMessage: body['mfa_challenge_token'] as String?,
+          ),
+        );
+      }
+      if (nextStep == 'authenticated' || nextStep == 'mfa_setup_required') {
+        final state = await _completeSignIn(
+          body,
+          expectedEmail: requested,
+          confirmAccountSwitch: confirmAccountSwitch ?? (_) async => false,
+        );
+        if (state is AuthStateAuthenticated) await _forgetMagicLinkRequest();
+        return state;
+      }
+      if (nextStep == 'oauth_code' || nextStep == 'oauth_resume') {
+        return _refuse(_magicLinkRefused(SdkErrorReason.notRequested));
+      }
+      if (nextStep == 'link_resent') {
+        // A new link was mailed to the same address, bound to the same secret:
+        // a new wait begins.
+        await _keepMagicLinkRequest(
+          requested,
+          request.secret,
+          nonce: request.nonce,
+        );
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.signInFailed,
+            reason: SdkErrorReason.unknown,
+            errorMessage: 'magic_link_resent',
+          ),
+        );
+      }
+      // `oauth_code` / `oauth_resume` answer only a link requested with
+      // OAuth parameters, which this SDK never sends.
+      return _emitErrorState(
+        const SdkError(
+          code: SdkErrorCode.signInFailed,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'unsupported_next_step',
+        ),
+      );
+    } catch (e) {
+      return _emitErrorState(
+        SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: '$e',
+        ),
+      );
+    }
+  }
+
+  /// Sign in with the one-time code [signInWithEmailOtp] sent to [email]
+  /// (`POST /v1/auth/email-otp/verify`).
+  ///
+  /// Resolves to [AuthStateAuthenticated] once the tokens verified and were
+  /// stored (also when the tenant requires a second factor the account has not
+  /// set up yet: the answer carries tokens for the grace period). An account
+  /// with a second factor resolves to an error state with
+  /// [SdkErrorCode.mfaStepUpRequired] whose `errorMessage` is the challenge id
+  /// for `verifyMfaImpl`, the same as [signIn].
+  ///
+  /// [code] is the 6-digit code from the email, or a 10-digit code.
+  ///
+  /// Errors: a code that is not 6 or 10 digits is refused before any request
+  /// ([SdkErrorCode.invalidCredentials], `otp_format`); a wrong, expired or
+  /// spent code, and an address locked after too many wrong codes, answer the
+  /// same 401 ([SdkErrorCode.invalidCredentials], `otp_invalid`); a 429 is
+  /// [SdkErrorCode.rateLimited] with [SdkError.retryAfter]; a 403 is
+  /// [SdkErrorCode.signInFailed] with the server's problem code as
+  /// `errorMessage` (for example `sso/login_enforced`).
+  Future<AuthState> verifyEmailOtp({
+    required String email,
+    required String code,
+  }) async {
+    _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
+    if (!RegExp(r'^\d{6}(\d{4})?$').hasMatch(code)) {
+      return _emitErrorState(
+        const SdkError(
+          code: SdkErrorCode.invalidCredentials,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'otp_format',
+        ),
+      );
+    }
+    try {
+      final r = await _http.postJson(
+        Uri.parse('$apiBaseUrl/v1/auth/email-otp/verify'),
+        <String, Object?>{'email': email, 'code': code},
+        headers: _apiKeyHeaders(),
+      );
+      _captureClockSkew(r);
+      if (r.statusCode == 401) {
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.invalidCredentials,
+            reason: SdkErrorReason.unknown,
+            errorMessage: 'otp_invalid',
+            httpStatus: 401,
+          ),
+        );
+      }
+      if (r.statusCode == 429) return _emitErrorState(_rateLimitedError(r));
+      if (r.statusCode == 403) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.signInFailed,
+            reason: SdkErrorReason.unknown,
+            errorMessage: _problemCodeOf(r),
+            httpStatus: 403,
+          ),
+        );
+      }
+      if (r.statusCode != 200) {
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.networkError,
+            reason: SdkErrorReason.network,
+            httpStatus: r.statusCode,
+          ),
+        );
+      }
+      final body = decodeJsonBody(r);
+      final nextStep = body['next_step'];
+      if (nextStep == 'mfa_verify') {
+        _emit(AuthEventType.componentStepChanged, AuthEventSeverity.info);
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.mfaStepUpRequired,
+            reason: SdkErrorReason.unknown,
+            errorMessage: body['mfa_challenge_token'] as String?,
+          ),
+        );
+      }
+      if (nextStep == 'authenticated' || nextStep == 'mfa_setup_required') {
+        return _completeSignIn(body);
+      }
+      // `oauth_code` / `oauth_resume` answer only a code requested with
+      // OAuth parameters, which this SDK never sends.
+      return _emitErrorState(
+        const SdkError(
+          code: SdkErrorCode.signInFailed,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'unsupported_next_step',
+        ),
+      );
+    } catch (e) {
+      return _emitErrorState(
+        SdkError(
+          code: SdkErrorCode.networkError,
+          reason: SdkErrorReason.network,
+          errorMessage: '$e',
+        ),
+      );
+    }
   }
 
   Future<bool> unlockWithBiometric({String reason = 'Unlock'}) async {
@@ -1841,11 +2355,20 @@ class RakomiAuth extends ChangeNotifier {
   Future<AuthState> completeSignIn(
     Map<String, Object?> body, {
     required String? oauthClientId,
-  }) => _completeSignIn(body, oauthClientId: oauthClientId);
+    String? expectedEmail,
+    Future<bool> Function(User to)? confirmAccountSwitch,
+  }) => _completeSignIn(
+    body,
+    oauthClientId: oauthClientId,
+    expectedEmail: expectedEmail,
+    confirmAccountSwitch: confirmAccountSwitch,
+  );
 
   Future<AuthState> _completeSignIn(
     Map<String, Object?> body, {
     String? oauthClientId,
+    String? expectedEmail,
+    Future<bool> Function(User to)? confirmAccountSwitch,
   }) async {
     final access = body['access_token'] as String?;
     final refresh = body['refresh_token'] as String?;
@@ -1884,6 +2407,30 @@ class RakomiAuth extends ChangeNotifier {
           errorMessage: 'access_token_verify_failed',
         ),
       );
+    }
+    if (expectedEmail != null) {
+      // A magic link: the session must be the requested account's, and may
+      // replace a different signed-in user only when the app confirms.
+      final to = _placeholderUserFromToken(access);
+      final signedIn = await _signedInUserId();
+      SdkErrorReason? refusal;
+      if (_normalizeEmail(to.email) != expectedEmail) {
+        refusal = SdkErrorReason.otherAccount;
+      } else if (signedIn != null &&
+          signedIn != to.id &&
+          (confirmAccountSwitch == null ||
+              await confirmAccountSwitch(to) != true)) {
+        refusal = SdkErrorReason.accountSwitchDeclined;
+      }
+      if (refusal != null) {
+        // Never stored; the session the server created is ended.
+        _endUnusedTokens(
+          clientId: oauthClientId,
+          accessToken: access,
+          refreshToken: refresh,
+        );
+        return _refuse(_magicLinkRefused(refusal));
+      }
     }
     // The ID token of a browser sign-in is kept only as the `id_token_hint`
     // of an RP-initiated logout, and only once verified: signed by the
@@ -2148,6 +2695,8 @@ class RakomiAuth extends ChangeNotifier {
     await adapter.storageDelete(idTokenKey(tenantId));
     await adapter.storageDelete(userKey(tenantId));
     await adapter.storageDelete(sessionKey(tenantId));
+    await adapter.storageDelete(magicLinkPendingKey(tenantId));
+    _magicLinkMfaBinding = null;
     // sibling RakomiProvider mounts (other
     // tenants) MUST be unaffected. Storage keys are tenant-scoped, so we
     // only nuke this tenant's data.
@@ -2238,18 +2787,26 @@ class _NoRefreshToken implements Exception {
 /// A 429 from a sign-in code or link request as a typed [SdkError]
 /// ([SdkErrorCode.rateLimited]). [SdkError.retryAfter] is the `Retry-After`
 /// header, else the problem body's `details.retryAfter` seconds; `null` when
-/// the server gave neither (no delay is invented).
+/// the server gave neither (no delay is invented). The problem code
+/// `ratelimit/resend_cooldown` (a code was requested for the same address
+/// moments ago; the one sent stays valid) gives
+/// [SdkErrorReason.resendCooldown]; any other 429 gives
+/// [SdkErrorReason.network].
 SdkError _rateLimitedError(http.Response response) {
   var retryAfter = parseRetryAfter(
     _headerOf(response, 'retry-after'),
     DateTime.now(),
   );
   String? detail;
+  var reason = SdkErrorReason.network;
   try {
     final body = jsonDecode(response.body);
     if (body is Map) {
       final d = body['detail'];
       if (d is String) detail = d;
+      if (body['code'] == 'ratelimit/resend_cooldown') {
+        reason = SdkErrorReason.resendCooldown;
+      }
       final details = body['details'];
       if (retryAfter == null && details is Map) {
         final seconds = details['retryAfter'];
@@ -2263,11 +2820,22 @@ SdkError _rateLimitedError(http.Response response) {
   }
   return SdkError(
     code: SdkErrorCode.rateLimited,
-    reason: SdkErrorReason.network,
+    reason: reason,
     errorMessage: detail,
     httpStatus: 429,
     retryAfter: retryAfter,
   );
+}
+
+/// The RFC 9457 problem `code` of [response], or `null` when the body is
+/// not JSON or names none.
+String? _problemCodeOf(http.Response response) {
+  try {
+    final c = decodeJsonBody(response)['code'];
+    return c is String ? c : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Case-insensitive header lookup (RFC 9110 §5.1). `dart:io` lower-cases

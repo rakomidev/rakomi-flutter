@@ -110,3 +110,10 @@ String userKey(String tenantId) => '$kStorageNamespace.user.$tenantId';
 
 /// Session snapshot cache (decoded `Session` JSON).
 String sessionKey(String tenantId) => '$kStorageNamespace.session.$tenantId';
+
+/// The sign-in link this device asked for (`{"email", "at", "secret"}`,
+/// the secret being the device secret presented at verify), required to
+/// complete one. `rakomi.v1.magic_link_pending.<tenantId>`. Secure storage
+/// only; cleared by the sign-in it completes.
+String magicLinkPendingKey(String tenantId) =>
+    '$kStorageNamespace.magic_link_pending.$tenantId';

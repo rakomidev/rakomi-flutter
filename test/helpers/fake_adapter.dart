@@ -122,7 +122,10 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   Stream<Uri> get deepLinkStream => _deepLink.stream;
 
   @override
-  Future<Uri?> getInitialDeepLink() async => null;
+  Future<Uri?> getInitialDeepLink() async => initialDeepLink;
+
+  /// The link that started the app (cold start), if any.
+  Uri? initialDeepLink;
 
   @override
   Future<bool> get biometricAvailable async => true;

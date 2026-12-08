@@ -45,13 +45,13 @@ bool _isHttpsOrLocalhost(Uri uri) {
 }
 
 /// Read `jwks_uri` from a discovery document fetched for [issuer]. The
-/// document's `issuer` must equal [issuer] exactly (one trailing slash is the
-/// only leniency); `jwks_uri` must be https (plain http only on localhost).
+/// document's `issuer` must be identical to [issuer] (RFC 8414 §3.3; a
+/// trailing slash names another issuer); `jwks_uri` must be https (plain http
+/// only on localhost).
 Uri extractJwksUri(Object? document, String issuer) {
   final doc = document is Map ? document : const <String, Object?>{};
   final docIssuer = doc['issuer'];
-  if (docIssuer is! String ||
-      stripTrailingSlash(docIssuer) != stripTrailingSlash(issuer)) {
+  if (docIssuer is! String || docIssuer != issuer) {
     throw IssuerMismatchException(
       'discovery document issuer $docIssuer does not equal the expected issuer $issuer',
     );
@@ -171,8 +171,7 @@ Future<Map<String, Object?>> resolveIssuerMetadata(
         ? decoded
         : const <String, Object?>{};
     final docIssuer = doc['issuer'];
-    if (docIssuer is! String ||
-        stripTrailingSlash(docIssuer) != stripTrailingSlash(issuer)) {
+    if (docIssuer is! String || docIssuer != issuer) {
       throw IssuerMismatchException(
         'discovery document issuer $docIssuer does not equal the expected issuer $issuer',
       );

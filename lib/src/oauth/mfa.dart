@@ -4,6 +4,7 @@ import '../auth/auth_controller.dart';
 import '../auth/auth_event.dart';
 import '../auth/auth_state.dart';
 import '../auth/errors.dart';
+import '../auth/user.dart';
 import '../internal/http_client.dart';
 import '../internal/version.dart';
 
@@ -29,9 +30,16 @@ extension RakomiMfaFlow on RakomiAuth {
   /// Verify a TOTP code against the API. [challengeId] is the
   /// `mfa_challenge_token` value returned from the primary login's
   /// `mfa_verify` response.
+  ///
+  /// A challenge from [RakomiAuth.verifyMagicLink] keeps that link's checks:
+  /// the session is kept only for the address the link was requested for,
+  /// and never replaces a different signed-in account unless
+  /// [confirmAccountSwitch] returns `true` (`SdkErrorCode.magicLinkRefused`
+  /// otherwise, and the session is ended).
   Future<AuthState> verifyMfaImpl(
     String code, {
     required String challengeId,
+    Future<bool> Function(User to)? confirmAccountSwitch,
   }) async {
     // Client-side input format guard. 6 numeric chars; leading
     // zeros preserved. Reject non-conforming input BEFORE any API call.
@@ -101,7 +109,21 @@ extension RakomiMfaFlow on RakomiAuth {
         AuthEventSeverity.info,
         metadata: <String, Object?>{'step': 'mfa_verified'},
       );
-      return completeSignIn(body, oauthClientId: null);
+      final linkEmail = magicLinkEmailForChallenge(challengeId);
+      final state = await completeSignIn(
+        body,
+        oauthClientId: null,
+        expectedEmail: linkEmail,
+        confirmAccountSwitch: confirmAccountSwitch,
+      );
+      // The challenge is spent once it produced a session, kept or refused.
+      if (linkEmail != null &&
+          (state is AuthStateAuthenticated ||
+              (state is AuthStateError &&
+                  state.error.code == SdkErrorCode.magicLinkRefused))) {
+        forgetMagicLinkChallenge();
+      }
+      return state;
     } catch (e) {
       final state = AuthStateError(
         SdkError(

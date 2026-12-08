@@ -119,6 +119,24 @@ void main() {
       );
     });
 
+    test('should-FAIL: refuses an issuer differing only by a trailing slash '
+        '(RFC 8414 §3.3 identical)', () {
+      expect(
+        () => extractJwksUri(<String, Object?>{
+          'issuer': '$issuer/',
+          'jwks_uri': jwksUri,
+        }, issuer),
+        throwsA(isA<IssuerMismatchException>()),
+      );
+      expect(
+        () => extractJwksUri(<String, Object?>{
+          'issuer': issuer,
+          'jwks_uri': jwksUri,
+        }, '$issuer/'),
+        throwsA(isA<IssuerMismatchException>()),
+      );
+    });
+
     test('refuses another issuer, a missing jwks_uri and plain http', () {
       expect(
         () => extractJwksUri(<String, Object?>{

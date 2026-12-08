@@ -190,7 +190,7 @@
                             </menuItem>
                             <menuItem title="Substitutions" id="9ic-FL-obx">
                                 <modifierMask key="keyEquivalentModifierMask"/>
-                                <menu key="submenu" title="Substitutions" id="FeM-Dq-WVr">
+                                <menu key="submenu" title="Substitutions" id="FeM-D8-WVr">
                                     <items>
                                         <menuItem title="Show Substitutions" id="z6F-FW-3nz">
                                             <modifierMask key="keyEquivalentModifierMask"/>
@@ -217,7 +217,7 @@
                                                 <action selector="toggleAutomaticDashSubstitution:" target="-1" id="oCt-pO-9gS"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Smart Links" id="cwL-Pq-jid">
+                                        <menuItem title="Smart Links" id="cwL-P1-jid">
                                             <modifierMask key="keyEquivalentModifierMask"/>
                                             <connections>
                                                 <action selector="toggleAutomaticLinkDetection:" target="-1" id="Gip-E3-Fov"/>
