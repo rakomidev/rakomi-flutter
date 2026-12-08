@@ -81,10 +81,10 @@ export function parsePubTree(out) {
 
 /**
  * Committed paths that stay in this repository and never reach pub.dev: the tests (this repository runs
- * `flutter test`), the `.pubignore` that keeps them out, and the release SBOM (signed and attached to the
- * GitHub Release instead). The `.pubignore` lists exactly the two directories/files besides itself.
+ * `flutter test`), the quickstart (examples/, built by this repository's CI), the `.pubignore` that keeps them out, and the release SBOM (signed and attached to the
+ * GitHub Release instead). The `.pubignore` lists exactly the directories/files besides itself.
  */
-export const REPOSITORY_ONLY = Object.freeze(['test/', '.pubignore', 'sbom.cdx.json'])
+export const REPOSITORY_ONLY = Object.freeze(['test/', 'examples/', '.pubignore', 'sbom.cdx.json'])
 
 /** A second package of this repository lives in .github/packages/<pub package name>. */
 export const COMPANION_DIR_RE = /^\.github\/packages\/[a-z][a-z0-9_]*$/
