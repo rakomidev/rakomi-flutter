@@ -1,12 +1,17 @@
 name: CI
 
 # Pull requests (including release pull requests) and pushes to main: format, analyze, test, the pub.dev
-# publish set, and check that the release scripts load.
+# publish set, build the quickstart in examples/quickstart against the package, and check that the release scripts
+# load. Every Monday the same jobs run again, so a break that comes from outside this repository (a new Flutter
+# release) shows up within the week.
 
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -50,6 +55,34 @@ jobs:
 
       - name: Test
         run: flutter test
+
+  # The quickstart app depends on the package in this repository by path, so a change to the package that breaks the
+  # app fails here. The web target needs no native toolchain, so it builds on Linux; no secret.
+  quickstart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: "3.41.7"
+          cache: false
+
+      - name: Resolve dependencies
+        working-directory: examples/quickstart
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: examples/quickstart
+        run: flutter analyze
+
+      - name: Build for the web
+        working-directory: examples/quickstart
+        run: flutter build web --dart-define=RAKOMI_ISSUER=https://issuer.example.test/t/tn_ci
 
   release-scripts:
     runs-on: ubuntu-latest
