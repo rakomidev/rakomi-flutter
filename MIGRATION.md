@@ -2,6 +2,65 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.6 → 0.7
+
+Update the dependency to `rakomi_flutter: 0.7.1` (exact pin on the 0.x line).
+
+### The package is a Flutter plugin; iOS 15.0 or later
+
+`rakomi_flutter` now ships Android and iOS code (the built-in DPoP signer), so rebuild the app after the update
+(`flutter clean`, then `pod install` where CocoaPods is used). The iOS plugin needs iOS 15.0 or later: raise the
+deployment target of the app (`platform :ios, '15.0'` in the `Podfile`, and the Xcode project) if it is lower.
+
+### A DPoP signer of your own implements `destroyKey()`
+
+`DpopProver` and `NativeDpopSigner` have a new `destroyKey()`, called at sign-out and when a refresh ends the
+session. A signer of your own keeps its key across an app restart under one stable alias until `destroyKey()` deletes
+it. The built-in `NativeKeystoreDpopProver.platform(tenantId:)` does both, so you can drop a bridge of your own.
+
+### A custom `DpopProver` puts `ath` into the proof
+
+`DpopProofInput` has an `ath` field; when it is not null the prover puts it into the proof payload (RFC 9449 §4.2).
+The `ath` constructor parameter is gone: `DpopProofInput.forAccessToken(htm:, htu:, accessToken:, nonce:)` derives it
+from the token. `DpopSession.resolveProof` no longer takes `accessToken:`; for a request that presents a token, call
+`resolveAccessTokenProof(htm, target, accessToken:)`.
+
+### `completeSignIn` follows `token_type`
+
+`completeSignIn` takes `dpopProofSent:`, and the session is bound only when the token response says `DPoP`. A
+`Bearer` answer leaves the session unbound, even when it was bound before.
+
+### A browser sign-in needs an ID token with the `nonce` it sent
+
+Every browser sign-in sends a `nonce`, and the code exchange must return an ID token that carries it. Without an ID
+token the sign-in fails with `signInFailed` (`id_token_missing`), and with another `nonce` with
+`id_token_nonce_mismatch`; the issued tokens are revoked. A refusal
+for the ID token (`id_token_verify_failed`) is returned once the revocations answered, or after 2 seconds at most.
+
+### Endpoints come from the discovery document
+
+The browser sign-in and a client session's refresh read `authorization_endpoint` and `token_endpoint` from the
+issuer's discovery document, whose `issuer` must equal the configured issuer. They are no longer built from
+`apiBaseUrl`. A document that cannot be read or trusted fails the sign-in before the browser opens
+(`discovery_unavailable`, `discovery_untrusted`, `authorization_endpoint_missing`, `token_endpoint_missing`).
+
+### Only an `at+jwt` token is an access token
+
+Access-token verification accepts only a JWT whose `typ` header is `at+jwt` or `application/at+jwt` (RFC 9068 §4).
+Every access token Rakomi issues carries it; a token of another type is refused by `hasValidSession()` and sign-in.
+
+### A failed sign-in keeps the signed-in session
+
+A browser sign-in that fails while a session is signed in (a step-up cancelled, refused or answered with an error)
+leaves `authState` signed in. Read the failure from the result of `performSocialSignIn` or the `signInFailed`
+event; only a sign-in without a session sets `AuthStateError`.
+
+### Configuration errors are `invalidConfig` / `notConfigured`
+
+`performSocialSignIn` without a client id returns `invalidConfig` (`oauth_client_id_missing`) with reason
+`notConfigured` instead of `unknown`. An `AuthenticationRequest` whose `prompt` combines `none` with another value
+returns `invalidConfig` / `notConfigured` (`prompt_invalid`) and no browser opens.
+
 ## 0.5 → 0.6
 
 Update the dependency to `rakomi_flutter: 0.6.1` (exact pin on the 0.x line).

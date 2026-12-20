@@ -6,18 +6,17 @@
 // STRUCTURE.
 //
 // SECURITY — key custody:
-//   The PRODUCTION prover ([NativeKeystoreDpopProver]) NEVER holds or signs with
-//   the private key in Dart. It routes signing to the native keystore
-//   (AndroidKeyStore/StrongBox on Android, Keychain/Secure Enclave on iOS) over a
-//   `MethodChannel`. The native side:
-//     1. generates a session ES256 (P-256) keypair in the secure element
-//        (`setIsStrongBoxBacked(true)` when available, non-extractable);
-//     2. returns ONLY the PUBLIC JWK coordinates (`x`, `y`);
-//     3. signs caller-supplied signing-input BYTES and returns the raw P1363/JOSE
-//        64-byte `R‖S` signature (NEVER the DER-wrapped form).
-//   The private key bytes NEVER cross the channel. A pure-Dart in-heap signing key
-//   is explicitly FORBIDDEN — see [NativeKeystoreDpopProver]'s contract
-//   note + the device-only residual described there.
+//   The prover ([NativeKeystoreDpopProver]) never holds or signs with the
+//   private key in Dart. It routes signing to a [NativeDpopSigner]; the built-in
+//   one ([PlatformDpopSigner], `NativeKeystoreDpopProver.platform`) talks over
+//   the `rakomi_flutter/dpop` method channel to the plugin's Android Keystore
+//   (StrongBox when available) and iOS Secure Enclave code, which:
+//     1. creates a non-extractable P-256 key under a stable per-tenant alias;
+//     2. returns only the public JWK coordinates (`x`, `y`);
+//     3. signs caller-supplied signing-input bytes and returns the raw
+//        P1363/JOSE 64-byte `R‖S` signature (never the DER form).
+//   The private key bytes never cross the channel. A pure-Dart in-heap signing
+//   key is forbidden.
 //
 // The prover OWNS every security-relevant proof field: `typ` (`dpop+jwt`), the
 // pinned `alg` (`ES256` — the Secure-Enclave-eligible cross-port baseline, NEVER
@@ -27,11 +26,11 @@
 // never influence the algorithm or inject claims. The proof carries NO PII
 // (exactly `{htm, htu, jti, iat}` + optional `nonce`).
 //
-// HOST-TESTABILITY: the production native channel is device-only; on the host VM
-// `flutter test` has no platform channels. The host suite injects a
-// pointycastle-backed TEST signer ([EcdsaP256NativeSigner.generate], clearly a
-// test fake) that implements the SAME [NativeDpopSigner] seam so the prover's
-// canonical assembly + structure are verifiable on a CI host without a device.
+// HOST-TESTABILITY: `flutter test` on the host has no platform keystore. The
+// host suite injects a pointycastle-backed test signer that implements the same
+// [NativeDpopSigner] seam, so the prover's assembly and structure are verified
+// without a device; the keystore code itself is exercised on a simulator,
+// emulator or device.
 
 import 'dart:convert' show base64Url, jsonEncode, utf8;
 import 'dart:math' show Random;
@@ -39,6 +38,8 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:meta/meta.dart';
+
+import 'platform_dpop_signer.dart';
 
 /// RFC 9449 DPoP proof generator — the canonical cross-port prover contract.
 ///
@@ -58,13 +59,33 @@ abstract interface class DpopProver {
   /// Lets the SDK pair `token_type == "DPoP"` with a `jkt` continuity check.
   /// Resolves the SAME value for the life of the session's keypair.
   Future<String> jktHint();
+
+  /// Delete the session keypair. The next [createProof] or [jktHint] uses a
+  /// new key. Called at sign-out and when a refresh ends the session.
+  Future<void> destroyKey();
 }
 
 /// The caller-supplied inputs to [DpopProver.createProof]. The caller provides
 /// ONLY the request binding; the prover owns every other claim.
 @immutable
 class DpopProofInput {
-  const DpopProofInput({required this.htm, required this.htu, this.nonce});
+  const DpopProofInput({required this.htm, required this.htu, this.nonce})
+    : ath = null;
+
+  /// The input of a request that presents an access token: `ath` is derived
+  /// from [accessToken] (RFC 9449 §4.2), so such a proof cannot be built
+  /// without it.
+  DpopProofInput.forAccessToken({
+    required this.htm,
+    required this.htu,
+    required String accessToken,
+    this.nonce,
+  }) : ath = accessTokenHash(accessToken);
+
+  /// RFC 9449 §4.2 `ath` of [accessToken]: base64url SHA-256 of its ASCII
+  /// form, without padding.
+  static String accessTokenHash(String accessToken) =>
+      base64UrlNoPad(sha256.convert(utf8.encode(accessToken)).bytes);
 
   /// HTTP method of the bound request — `"POST"` for the refresh call.
   final String htm;
@@ -75,6 +96,12 @@ class DpopProofInput {
 
   /// Optional RFC 9449 §8 server nonce, echoed into the proof on a retry.
   final String? nonce;
+
+  /// RFC 9449 §4.2 `ath`: base64url SHA-256 of the access token the request
+  /// presents (built by [DpopProofInput.forAccessToken]); `null` when it
+  /// presents none (a sign-in or token-endpoint call). A request that presents
+  /// an access token always carries it.
+  final String? ath;
 }
 
 /// The native-keystore signing seam. The PRODUCTION impl bridges to a
@@ -91,6 +118,16 @@ abstract interface class NativeDpopSigner {
   /// JOSE 64-byte `R‖S` signature (NOT DER), so the prover base64url-no-pads it
   /// directly into the JWS.
   Future<Uint8List> signEs256(Uint8List signingInput);
+
+  /// Delete the session keypair from the keystore. A later
+  /// [publicCoordinates] creates a new one.
+  ///
+  /// The keypair MUST persist across an app restart under one stable alias
+  /// until this is called: a bound session keeps its refresh token, and the
+  /// server accepts it only with a proof from the same key. The SDK stores the
+  /// bound key's thumbprint with the session and, when the keypair that comes
+  /// back after a restart has another thumbprint, ends the session.
+  Future<void> destroyKey();
 }
 
 /// Base64url WITHOUT padding (RFC 7515 §2 / RFC 7638). Never use the padded form
@@ -101,25 +138,27 @@ String base64UrlNoPad(List<int> bytes) {
   return pad == -1 ? s : s.substring(0, pad);
 }
 
-/// The production DPoP prover. Routes ALL signing to [signer] (a native-keystore
-/// `MethodChannel` bridge); never holds the private key in Dart heap.
+/// The production DPoP prover. Routes all signing to [signer]; never holds the
+/// private key in Dart heap.
 ///
-/// Wire `signer` to a `MethodChannel('rakomi_flutter/dpop')` bridge whose native
-/// side (Kotlin/Swift) implements:
-///   - `generateSessionKey` → creates a non-extractable ES256 key in
-///     AndroidKeyStore/StrongBox or Keychain/Secure Enclave, returns `{x, y}`;
-///   - `sign({signingInput}) ` → returns the raw 64-byte `R‖S` signature;
-///   - `destroySessionKey` → deletes the key on logout.
-///
-/// DEVICE-ONLY RESIDUAL: the Kotlin/Swift `MethodChannel` handler + the
-/// secure-element key ceremony are device-only and not compilable/runnable under
-/// host `flutter test`. They are validated on-device, out
-/// of band. The Dart-side canonical assembly below is what the host suite covers
-/// via a pointycastle test fake of [NativeDpopSigner].
+/// On Android and iOS use [NativeKeystoreDpopProver.platform], which signs with
+/// a key in the platform keystore. To keep the key somewhere else, pass your
+/// own [NativeDpopSigner]. It must keep the key under one stable alias across
+/// an app restart until [NativeDpopSigner.destroyKey]: a bound session is
+/// restored only when the key that comes back has the thumbprint stored with
+/// the session.
 class NativeKeystoreDpopProver implements DpopProver {
   NativeKeystoreDpopProver({required NativeDpopSigner signer, Random? random})
     : _signer = signer,
       _random = random ?? Random.secure();
+
+  /// A prover whose key lives in the platform keystore: Android Keystore
+  /// (StrongBox when the device has it) or the iOS Secure Enclave (a
+  /// device-only Keychain key where there is no Secure Enclave, such as the
+  /// iOS Simulator). [tenantId] is the value passed to `RakomiProvider`
+  /// (`tenantId`, or the publishable key when no tenant id is set).
+  factory NativeKeystoreDpopProver.platform({required String tenantId}) =>
+      NativeKeystoreDpopProver(signer: PlatformDpopSigner(tenantId: tenantId));
 
   final NativeDpopSigner _signer;
 
@@ -174,7 +213,8 @@ class NativeKeystoreDpopProver implements DpopProver {
       'jwk': jwk, // public-only
     };
 
-    // Payload — exactly `{htm, htu, iat, jti}` (+ `nonce` when present). No PII.
+    // Payload — exactly `{htm, htu, iat, jti}` (+ `nonce` and `ath` when
+    // present). No PII.
     final payload = <String, Object?>{
       'htm': input.htm,
       'htu': input.htu,
@@ -182,6 +222,7 @@ class NativeKeystoreDpopProver implements DpopProver {
           DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000, // seconds int
       'jti': _newJtiV4(),
       if (input.nonce != null) 'nonce': input.nonce,
+      if (input.ath != null) 'ath': input.ath,
     };
 
     final headerB64 = base64UrlNoPad(utf8.encode(jsonEncode(header)));
@@ -204,6 +245,14 @@ class NativeKeystoreDpopProver implements DpopProver {
     final sigB64 = base64UrlNoPad(rawSig);
 
     return '$signingInput.$sigB64';
+  }
+
+  @override
+  Future<void> destroyKey() async {
+    // The cached public JWK and thumbprint belong to the key being deleted.
+    _publicJwk = null;
+    _jkt = null;
+    await _signer.destroyKey();
   }
 
   @override

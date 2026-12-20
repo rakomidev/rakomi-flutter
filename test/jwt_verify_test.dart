@@ -28,13 +28,85 @@ void main() {
     Map<String, Object?> claims, {
     String alg = 'RS256',
     String kid = 'k1',
+    String? typ = 'at+jwt',
   }) {
     final jwt = djw.JWT(
       claims,
-      header: <String, Object?>{'alg': alg, 'typ': 'JWT', 'kid': kid},
+      header: <String, Object?>{'alg': alg, 'typ': ?typ, 'kid': kid},
     );
     return jwt.sign(privateKey, algorithm: djw.JWTAlgorithm.RS256);
   }
+
+  group('typ (RFC 9068 §4) — only an access token verifies', () {
+    Map<String, Object?> claims(DateTime now) => <String, Object?>{
+      'iss': 'https://api.rakomi.test',
+      'aud': 'pk_test_demo',
+      'sub': 'usr_001',
+      'iat': now.millisecondsSinceEpoch ~/ 1000,
+      'exp':
+          now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/ 1000,
+    };
+
+    for (final typ in <String>[
+      'at+jwt',
+      'application/at+jwt',
+      'AT+JWT',
+      'Application/At+Jwt',
+    ]) {
+      test('should-PASS: typ $typ', () {
+        final now = DateTime.now().toUtc();
+        final r = verifier.verify(
+          token: sign(claims(now), typ: typ),
+          jwks: <String, VerificationKey>{'k1': publicKey},
+          now: now,
+        );
+        expect(r, isA<JwtVerifyOk>());
+      });
+    }
+
+    for (final typ in <String?>[
+      'JWT',
+      'logout+jwt',
+      'secevent+jwt',
+      'at+jwt+extra',
+      null,
+    ]) {
+      test(
+        'should-FAIL: the same token typed $typ is refused (typRejected)',
+        () {
+          final now = DateTime.now().toUtc();
+          final r = verifier.verify(
+            token: sign(claims(now), typ: typ),
+            jwks: <String, VerificationKey>{'k1': publicKey},
+            now: now,
+          );
+          expect(r, isA<JwtVerifyError>());
+          expect(
+            (r as JwtVerifyError).reason,
+            JwtVerifyErrorReason.typRejected,
+          );
+        },
+      );
+    }
+
+    test(
+      'the OIDC ID-token check (requireAccessTokenTyp: false) still takes typ JWT',
+      () {
+        final now = DateTime.now().toUtc();
+        const idVerifier = JwtVerifier(
+          expectedIssuer: 'https://api.rakomi.test',
+          expectedAudience: 'pk_test_demo',
+          requireAccessTokenTyp: false,
+        );
+        final r = idVerifier.verify(
+          token: sign(claims(now), typ: 'JWT'),
+          jwks: <String, VerificationKey>{'k1': publicKey},
+          now: now,
+        );
+        expect(r, isA<JwtVerifyOk>());
+      },
+    );
+  });
 
   group('JWT verify (RS256 hardcoded)', () {
     test('happy path — valid claims pass', () {

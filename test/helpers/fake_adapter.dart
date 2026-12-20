@@ -49,8 +49,12 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   @override
   Future<String?> storageRead(String key) async => _secure[key];
 
+  /// Awaited before every write (throw to fail the write).
+  Future<void> Function(String key, String value)? beforeWrite;
+
   @override
   Future<void> storageWrite(String key, String value) async {
+    await beforeWrite?.call(key, value);
     _secure[key] = value;
   }
 

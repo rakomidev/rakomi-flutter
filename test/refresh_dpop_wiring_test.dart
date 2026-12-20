@@ -50,6 +50,9 @@ class _StubSigner implements NativeDpopSigner {
   }
 
   @override
+  Future<void> destroyKey() async {}
+
+  @override
   Future<Uint8List> signEs256(Uint8List signingInput) async {
     // Deterministic 64-byte R‖S derived from the input (not real ECDSA — this
     // suite asserts the header is attached, not signature validity).
@@ -68,6 +71,9 @@ class _FailingSigner implements NativeDpopSigner {
   @override
   Future<({String x, String y})> publicCoordinates() =>
       _delegate.publicCoordinates();
+  @override
+  Future<void> destroyKey() async {}
+
   @override
   Future<Uint8List> signEs256(Uint8List signingInput) async =>
       throw StateError('enclave unavailable');

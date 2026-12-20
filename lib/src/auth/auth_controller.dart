@@ -4,7 +4,9 @@ import 'dart:convert' show base64Url, jsonDecode, jsonEncode, utf8;
 import 'package:flutter/foundation.dart' show ChangeNotifier, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart' show parseHttpDate;
+import 'package:meta/meta.dart' show internal;
 
+import '../internal/auth_time.dart';
 import '../internal/http_client.dart';
 import '../internal/issuer_jwks.dart'
     show IssuerMismatchException, discoveryOriginFor, resolveIssuerMetadata;
@@ -23,6 +25,7 @@ import 'dpop_refresh.dart';
 import 'dpop_session.dart';
 import 'email_verification.dart';
 import 'errors.dart';
+import 'organizations.dart';
 import 'refresh_failure.dart';
 import 'sign_out_result.dart';
 import 'social_provider.dart';
@@ -42,6 +45,11 @@ const List<Duration> kSignOutBackoff = <Duration>[
 
 /// Upper bound on a server-supplied `Retry-After` honoured during sign-out.
 const Duration kSignOutMaxRetryAfter = Duration(seconds: 5);
+
+/// How long a sign-in refused after the code exchange (its ID token or
+/// `auth_time`) waits for the revocation of the refresh token the server
+/// issued before the refusal is returned. Same as the React SDK.
+const Duration kRefusedSignInRevokeWait = Duration(seconds: 2);
 
 /// Default reason shown in the system biometric dialog when
 /// [RakomiAuth.requireBiometricUnlock] is on.
@@ -67,6 +75,7 @@ class RakomiAuth extends ChangeNotifier {
     this.preferEphemeralBrowserSession = true,
     this.postLogoutRedirectUri,
     this.endSessionTimeout = const Duration(seconds: 30),
+    this.requestTimeout,
     Duration refreshLeadtime = kDefaultRefreshLeadtime,
     Duration freshAuthWindow = const Duration(seconds: 30),
     this.requireBiometricUnlock = false,
@@ -125,10 +134,32 @@ class RakomiAuth extends ChangeNotifier {
   /// How long [signOut] waits for the logout page to return to the app.
   final Duration endSessionTimeout;
 
+  /// Total time one request to the issuer's token, revocation or discovery
+  /// endpoint, or to the API, may take (connect, response and body). Past it
+  /// the call fails like any transport error. `null`: 10 seconds, and 6
+  /// seconds for a refresh-token grant. A value set here applies to every
+  /// request as given, except that a refresh-token grant never waits longer
+  /// than 6 seconds (the SDK retries a refresh only inside an 8 second window,
+  /// and the server accepts a lost-response retry only shortly after the
+  /// rotation).
+  final Duration? requestTimeout;
+
+  Duration get _issuerTimeout => requestTimeout ?? kDefaultRequestTimeout;
+  Duration get _refreshTimeout {
+    final t = requestTimeout;
+    return t == null || t > kDefaultRefreshTimeout ? kDefaultRefreshTimeout : t;
+  }
+
   /// Delays between sign-out attempts after a transient failure (tests
   /// shorten them).
   @visibleForTesting
   List<Duration> signOutBackoff = kSignOutBackoff;
+
+  /// How long a sign-in refused after the code exchange waits for the
+  /// revocation of its refresh token before the refusal is returned (tests
+  /// shorten it). The revocation goes on past it.
+  @visibleForTesting
+  Duration refusedSignInRevokeWait = kRefusedSignInRevokeWait;
 
   /// The issuer's discovery document, read once per instance.
   Map<String, Object?>? _metadata;
@@ -189,6 +220,10 @@ class RakomiAuth extends ChangeNotifier {
   /// session's refresh failed meanwhile) goes on.
   int _explicitEnds = 0;
 
+  /// Advanced when a sign-in starts completing (its tokens arrived): a refusal
+  /// that finds it moved on does not replace the newer sign-in's state.
+  int _signInAttempts = 0;
+
   /// The local clear running, if any: a sign-in writes its session only after
   /// it, so the clear of the previous session deletes nothing of the new one.
   Future<void>? _localSignOutRunning;
@@ -242,12 +277,27 @@ class RakomiAuth extends ChangeNotifier {
   int _clockSkewMs = 0;
   bool _clockSkewLoaded = false;
 
+  /// Organizations of the signed-in user (list, create, switch, invitations,
+  /// members), plus the public invitation lookup.
+  late final RakomiOrganizations organizations = RakomiOrganizations(
+    apiBaseUrl: apiBaseUrl,
+    httpClient: () => _http.inner,
+    userAgent: rakomiFlutterUserAgent,
+    accessToken: getToken,
+    authHeaders: _accessTokenHeaders,
+    requestTimeout: _issuerTimeout,
+  );
+
   RakomiHttpClient get _http {
     final inner = adapter.httpClient;
     if (inner is! http.Client) {
       throw StateError('Adapter httpClient must be a package:http Client');
     }
-    return RakomiHttpClient(inner, userAgent: rakomiFlutterUserAgent);
+    return RakomiHttpClient(
+      inner,
+      userAgent: rakomiFlutterUserAgent,
+      requestTimeout: _issuerTimeout,
+    );
   }
 
   /// Headers for an `apiKeyAuth()`-protected endpoint (login, register,
@@ -259,6 +309,128 @@ class RakomiAuth extends ChangeNotifier {
   Map<String, String> _apiKeyHeaders([Map<String, String>? extra]) {
     return <String, String>{'X-API-Key': publishableKey, ...?extra};
   }
+
+  /// Internal seam — exposed to extensions (oauth, mfa). NOT part of the
+  /// public surface. The headers of a sign-in request that can create a
+  /// session at [url]: the publishable key and, when DPoP is enabled, a fresh
+  /// RFC 9449 proof for `POST [url]` (no `ath`: no access token is presented
+  /// yet). A proof that cannot be built is an [SdkError] and nothing is sent:
+  /// a sign-in never goes out without the proof the app asked for.
+  @internal
+  Future<({Map<String, String> headers, bool dpopProof, SdkError? error})>
+  signInHeaders(String url) async {
+    final session = _dpopSession;
+    if (session == null) {
+      return (headers: _apiKeyHeaders(), dpopProof: false, error: null);
+    }
+    String? proof;
+    try {
+      proof = await session.resolveProof('POST', url);
+    } catch (_) {
+      proof = null;
+    }
+    if (proof == null || proof.isEmpty) {
+      return (
+        headers: _apiKeyHeaders(),
+        dpopProof: false,
+        error: const SdkError(
+          code: SdkErrorCode.signInFailed,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'dpop_prover_unavailable',
+        ),
+      );
+    }
+    return (
+      headers: _apiKeyHeaders(<String, String>{'DPoP': proof}),
+      dpopProof: true,
+      error: null,
+    );
+  }
+
+  /// Internal seam — the authorization-code exchange at the issuer's
+  /// `token_endpoint` ([issuerEndpoint]; an endpoint that cannot be resolved
+  /// is the returned error and nothing is sent). With DPoP enabled it carries a proof (RFC 9449 §4.1); a `use_dpop_nonce`
+  /// answer with a `DPoP-Nonce` header is retried once with a new proof that
+  /// carries the nonce (RFC 9449 §8). A proof that cannot be built is an
+  /// [SdkError] and nothing is sent.
+  @internal
+  Future<({http.Response? response, bool dpopProof, SdkError? error})>
+  exchangeAuthorizationCode(Map<String, String> form) async {
+    final String url;
+    try {
+      url = (await issuerEndpoint('token_endpoint')).toString();
+    } on SdkError catch (e) {
+      return (response: null, dpopProof: false, error: e);
+    }
+    final session = _dpopSession;
+    if (session == null) {
+      final r = await _http.postForm(Uri.parse(url), form);
+      return (response: r, dpopProof: false, error: null);
+    }
+    const unavailable = SdkError(
+      code: SdkErrorCode.codeExchangeFailed,
+      reason: SdkErrorReason.unknown,
+      errorMessage: 'dpop_prover_unavailable',
+    );
+    Future<String?> proofFor({String? nonce}) async {
+      try {
+        final proof = await session.resolveProof('POST', url, nonce: nonce);
+        return proof.isEmpty ? null : proof;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final first = await proofFor();
+    if (first == null) {
+      return (response: null, dpopProof: false, error: unavailable);
+    }
+    var r = await _http.postForm(
+      Uri.parse(url),
+      form,
+      headers: {'DPoP': first},
+    );
+    final nonce = r.headers['dpop-nonce'];
+    if (r.statusCode == 400 && nonce != null && nonce.isNotEmpty) {
+      String? error;
+      try {
+        error = decodeJsonBody(r)['error'] as String?;
+      } catch (_) {
+        error = null;
+      }
+      if (error == 'use_dpop_nonce') {
+        final retry = await proofFor(nonce: nonce);
+        if (retry == null) {
+          return (response: null, dpopProof: false, error: unavailable);
+        }
+        r = await _http.postForm(
+          Uri.parse(url),
+          form,
+          headers: {'DPoP': retry},
+        );
+      }
+    }
+    return (response: r, dpopProof: true, error: null);
+  }
+
+  /// Internal seam. Whether [r] refuses the DPoP proof of a sign-in request:
+  /// a 401 whose `WWW-Authenticate` challenge is the `DPoP` scheme (RFC 9449
+  /// §7.1), not a wrong credential.
+  @internal
+  bool dpopProofRejected(http.Response r) =>
+      r.statusCode == 401 &&
+      (r.headers['www-authenticate'] ?? '').trimLeft().toLowerCase().startsWith(
+        'dpop',
+      );
+
+  /// Internal seam. The error of a sign-in whose DPoP proof the server refused.
+  @internal
+  static const SdkError dpopProofRejectedError = SdkError(
+    code: SdkErrorCode.signInFailed,
+    reason: SdkErrorReason.unknown,
+    errorMessage: 'invalid_dpop_proof',
+    httpStatus: 401,
+  );
 
   /// Registering-device bindings of the running sign-up flow (memory only).
   final SignupBindings _signupBindings = SignupBindings();
@@ -571,7 +743,9 @@ class RakomiAuth extends ChangeNotifier {
     // Capture the access token BEFORE `_localSignOut()` clears it —
     // `/v1/auth/logout` is `jwtAuth()`-guarded (Bearer access token).
     final accessToken = _accessToken;
-    await _localSignOut();
+    // The DPoP key stays until the server session is ended: a bound logout
+    // needs a proof from it.
+    final clearedEpoch = await _localSignOut(endDpopKey: false);
     _emit(AuthEventType.signedOut, AuthEventSeverity.info);
 
     final client = (clientId == null || clientId.isEmpty) ? null : clientId;
@@ -610,6 +784,8 @@ class RakomiAuth extends ChangeNotifier {
       // itself; a not confirmed end of either is the outcome.
       if (lateEnd.end != ServerSessionEnd.none) server = lateEnd;
     }
+
+    await _endDpopKey(clearedEpoch);
 
     final BrowserSessionEnd browser;
     String? browserReason;
@@ -655,9 +831,57 @@ class RakomiAuth extends ChangeNotifier {
       issuer,
       inner,
       discoveryOrigin: discoveryOriginFor(issuer, apiBaseUrl),
+      timeout: _issuerTimeout,
     );
     _metadata = doc;
     return doc;
+  }
+
+  /// Internal seam — exposed to the oauth extension. NOT part of the public
+  /// surface. The endpoint [name] (`authorization_endpoint`,
+  /// `token_endpoint`, `revocation_endpoint`) of the issuer's discovery
+  /// document, never a URL built or guessed from [apiBaseUrl]. Throws an
+  /// [SdkError]: `discovery_unavailable` (network) when no document could be
+  /// read; `discovery_untrusted` for a document of another issuer or with an
+  /// insecure endpoint, and `<name>_missing` when it names no such endpoint
+  /// (both invalid configuration).
+  @internal
+  Future<Uri> issuerEndpoint(String name) async {
+    final Map<String, Object?> metadata;
+    try {
+      metadata = await _issuerMetadata();
+    } on IssuerMismatchException catch (e) {
+      // A document of another issuer is a refusal, not an outage.
+      throw SdkError(
+        code: SdkErrorCode.invalidConfig,
+        reason: SdkErrorReason.unknown,
+        errorMessage: 'discovery_untrusted',
+        cause: e,
+      );
+    } on FormatException catch (e) {
+      throw SdkError(
+        code: SdkErrorCode.invalidConfig,
+        reason: SdkErrorReason.unknown,
+        errorMessage: 'discovery_untrusted',
+        cause: e,
+      );
+    } catch (e) {
+      throw SdkError(
+        code: SdkErrorCode.networkError,
+        reason: SdkErrorReason.network,
+        errorMessage: 'discovery_unavailable',
+        cause: e,
+      );
+    }
+    final endpoint = metadata[name];
+    if (endpoint is! String || endpoint.isEmpty) {
+      throw SdkError(
+        code: SdkErrorCode.invalidConfig,
+        reason: SdkErrorReason.unknown,
+        errorMessage: '${name}_missing',
+      );
+    }
+    return Uri.parse(endpoint);
   }
 
   /// RP-initiated logout in the system browser. `null` when the logout page
@@ -1012,11 +1236,12 @@ class RakomiAuth extends ChangeNotifier {
   /// A refusal made on this device before or instead of a session: reported
   /// to the caller and on `events`, without touching the current state (a
   /// link nobody asked for must not disturb the session that is there).
-  AuthStateError _refuse(SdkError error) {
+  AuthStateError _refuse(SdkError error, {Map<String, Object?>? metadata}) {
     _emit(
       AuthEventType.signInFailed,
       AuthEventSeverity.security,
       errorMessage: error.toString(),
+      metadata: metadata,
     );
     return AuthStateError(error);
   }
@@ -1150,13 +1375,16 @@ class RakomiAuth extends ChangeNotifier {
     }
     final requested = request.email;
     try {
+      final dpop = await signInHeaders('$apiBaseUrl/v1/auth/magic-link/verify');
+      if (dpop.error != null) return _emitErrorState(dpop.error!);
       final r = await _http.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/magic-link/verify'),
         // The secret of the request: the server completes the link only for it.
         <String, Object?>{'token': token, 'device_secret': request.secret},
-        headers: _apiKeyHeaders(),
+        headers: dpop.headers,
       );
       _captureClockSkew(r);
+      if (dpopProofRejected(r)) return _emitErrorState(dpopProofRejectedError);
       if (r.statusCode == 401) {
         return _emitErrorState(
           const SdkError(
@@ -1212,6 +1440,7 @@ class RakomiAuth extends ChangeNotifier {
           body,
           expectedEmail: requested,
           confirmAccountSwitch: confirmAccountSwitch ?? (_) async => false,
+          dpopProofSent: dpop.dpopProof,
         );
         if (state is AuthStateAuthenticated) await _forgetMagicLinkRequest();
         return state;
@@ -1289,12 +1518,15 @@ class RakomiAuth extends ChangeNotifier {
       );
     }
     try {
+      final dpop = await signInHeaders('$apiBaseUrl/v1/auth/email-otp/verify');
+      if (dpop.error != null) return _emitErrorState(dpop.error!);
       final r = await _http.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/email-otp/verify'),
         <String, Object?>{'email': email, 'code': code},
-        headers: _apiKeyHeaders(),
+        headers: dpop.headers,
       );
       _captureClockSkew(r);
+      if (dpopProofRejected(r)) return _emitErrorState(dpopProofRejectedError);
       if (r.statusCode == 401) {
         return _emitErrorState(
           const SdkError(
@@ -1338,7 +1570,7 @@ class RakomiAuth extends ChangeNotifier {
         );
       }
       if (nextStep == 'authenticated' || nextStep == 'mfa_setup_required') {
-        return _completeSignIn(body);
+        return _completeSignIn(body, dpopProofSent: dpop.dpopProof);
       }
       // `oauth_code` / `oauth_resume` answer only a code requested with
       // OAuth parameters, which this SDK never sends.
@@ -1504,6 +1736,25 @@ class RakomiAuth extends ChangeNotifier {
         completer.completeError(const _NoRefreshToken());
         return null;
       }
+      // A session stored as bound is refreshed only with a proof from its key.
+      // When the key is gone the refresh token is useless: the session ends,
+      // and no proof-less refresh is sent.
+      final dpopLoss = await _dpopBindingLoss();
+      if (epoch != _sessionEpoch) {
+        _completeSessionEndedDuringRefresh(completer);
+        return null;
+      }
+      if (dpopLoss != null) {
+        _emit(
+          AuthEventType.refreshFailed,
+          AuthEventSeverity.security,
+          errorMessage: dpopLoss.errorMessage,
+        );
+        await _localSignOut();
+        _setState(AuthStateError(dpopLoss));
+        completer.completeError(dpopLoss);
+        return null;
+      }
       // when the session is DPoP-bound,
       // route through `refreshWithDpop` (attach a fresh RFC 9449 proof + single
       // bounded nonce retry + three-class taxonomy). Otherwise a plain Bearer
@@ -1553,8 +1804,9 @@ class RakomiAuth extends ChangeNotifier {
       // transport failure (the answer may have been lost after the rotation),
       // and the one immediate retry did not settle it: the outcome is unknown.
       // Presenting the token again later would be a reuse if it was rotated,
-      // and a reuse revokes every session of the user — so end the session
-      // here and let the user sign in again.
+      // and a reuse revokes every session of the user — so the token is never
+      // presented again: it is dropped, the current access token serves until
+      // it expires, then the session ends locally and the user signs in again.
       final uncertainStatus = exchange.uncertainAfterStatus;
       if (uncertainStatus != null) {
         _emit(
@@ -1562,7 +1814,7 @@ class RakomiAuth extends ChangeNotifier {
           AuthEventSeverity.security,
           errorMessage: 'refresh_outcome_unknown',
         );
-        await _localSignOut();
+        await _endAtAccessExpiry(epoch);
         completer.completeError(
           SdkError(
             code: SdkErrorCode.refreshFailed,
@@ -1596,16 +1848,17 @@ class RakomiAuth extends ChangeNotifier {
           );
           return null;
         }
-        // `invalid_dpop_proof` (incl. cold-start re-bind) /
-        // `invalid_refresh_token` ⇒ full local sign-out → re-login re-binds a
-        // fresh key. `dpop_prover_unavailable` ⇒ same (no usable session).
+        // `invalid_dpop_proof` / `invalid_refresh_token` ⇒ full local sign-out
+        // (the key is deleted) → re-login binds a new key. `dpop_prover_unavailable` ⇒ same (no usable session).
         await _localSignOut();
         // After a 2xx the SDK cannot use, the rotated refresh token that
         // answer carried (if readable) is ended.
-        _endUnusedTokens(
-          clientId: storedClientId,
-          accessToken: null,
-          refreshToken: exchange.unusableAnswerRefreshToken,
+        unawaited(
+          _endUnusedTokens(
+            clientId: storedClientId,
+            accessToken: null,
+            refreshToken: exchange.unusableAnswerRefreshToken,
+          ),
         );
         completer.completeError(
           SdkError(
@@ -1641,10 +1894,12 @@ class RakomiAuth extends ChangeNotifier {
         await _localSignOut();
         // The rotated refresh token, when the answer still carries one, is
         // ended: left alone it would stay valid until it expires.
-        _endUnusedTokens(
-          clientId: storedClientId,
-          accessToken: null,
-          refreshToken: exchange.unusableAnswerRefreshToken,
+        unawaited(
+          _endUnusedTokens(
+            clientId: storedClientId,
+            accessToken: null,
+            refreshToken: exchange.unusableAnswerRefreshToken,
+          ),
         );
         completer.completeError(
           SdkError(
@@ -1686,7 +1941,55 @@ class RakomiAuth extends ChangeNotifier {
         return null;
       }
       final refreshToken = body!['refresh_token'] as String? ?? token;
-      if (!await _verifyToken(accessToken!)) {
+      final verdict = await _verifyTokenVerdict(accessToken!);
+      if (verdict == _TokenVerdict.keysUnavailable && epoch == _sessionEpoch) {
+        // The signing keys could not be fetched: a network failure, not a
+        // refusal of the answer, so nothing it issued is ended and the
+        // session is kept. A rotated refresh token replaces the consumed one
+        // (presenting that one again would be a reuse); the unverified access
+        // token is not used.
+        final rotated = body['refresh_token'] as String?;
+        if (rotated != null && rotated.isNotEmpty) {
+          try {
+            await adapter.storageWrite(refreshTokenKey(tenantId), rotated);
+          } catch (e) {
+            // As on the normal path: the rotated token is not stored, so the
+            // session is not claimed (the consumed one must not be sent again).
+            final err = SdkError(
+              code: SdkErrorCode.storageError,
+              reason: SdkErrorReason.unknown,
+              errorMessage: 'storage_write_failed',
+              cause: e,
+            );
+            _setState(AuthStateError(err));
+            _emit(
+              AuthEventType.refreshFailed,
+              AuthEventSeverity.security,
+              errorMessage: 'storage_write_failed',
+            );
+            completer.completeError(err);
+            return null;
+          }
+          if (epoch != _sessionEpoch) {
+            final stored = await adapter.storageRead(refreshTokenKey(tenantId));
+            if (stored != null && constantTimeStringEquals(stored, rotated)) {
+              await adapter.storageDelete(refreshTokenKey(tenantId));
+            }
+            exchangeSettled.complete(
+              await _discardRefreshedTokens(
+                clientId: storedClientId,
+                accessToken: accessToken,
+                rotatedRefreshToken: rotated,
+              ),
+            );
+            _completeSessionEndedDuringRefresh(completer);
+            return null;
+          }
+        }
+        _failRefreshKeepingSession(completer, status: 0);
+        return null;
+      }
+      if (verdict != _TokenVerdict.verified) {
         if (epoch != _sessionEpoch) {
           // Ended while the token was verified: the answer belongs to the
           // ended session; a newer one is never cleared by it.
@@ -1707,14 +2010,17 @@ class RakomiAuth extends ChangeNotifier {
           AuthEventSeverity.security,
           errorMessage: 'access_token_verify_failed',
         );
-        await _localSignOut();
+        // The DPoP key stays until the first-party logout below has used it.
+        final clearedEpoch = await _localSignOut(endDpopKey: false);
         // The tokens of this answer are ended: the refresh token it carries
         // (or, not rotated, the one presented, still live) for a client
         // session, the session of its access token for a first-party one.
-        _endUnusedTokens(
-          clientId: storedClientId,
-          accessToken: accessToken,
-          refreshToken: refreshToken,
+        unawaited(
+          _endUnusedTokens(
+            clientId: storedClientId,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+          ).whenComplete(() => _endDpopKey(clearedEpoch)),
         );
         completer.completeError(
           const SdkError(
@@ -1737,6 +2043,7 @@ class RakomiAuth extends ChangeNotifier {
         return null;
       }
       try {
+        await _storeDpopBinding();
         await adapter.storageWrite(refreshTokenKey(tenantId), refreshToken);
       } catch (e) {
         if (epoch != _sessionEpoch) {
@@ -1874,19 +2181,29 @@ class RakomiAuth extends ChangeNotifier {
 
   /// End the tokens a refresh got after its session ended: the server issued
   /// them, so left alone they would stay valid until they expire. A client
-  /// session revokes the rotated refresh token (RFC 7009); a first-party
-  /// session logs out with the new access token.
+  /// session revokes the rotated refresh token, then the new access token
+  /// (RFC 7009), and reports the refresh token's outcome, or the access
+  /// token's once the refresh token ended; a first-party session logs out
+  /// with the new access token.
   Future<({ServerSessionEnd end, SdkError? error})> _discardRefreshedTokens({
     required String? clientId,
     required String accessToken,
     required String? rotatedRefreshToken,
   }) async {
     if (clientId != null && clientId.isNotEmpty) {
-      if (rotatedRefreshToken == null || rotatedRefreshToken.isEmpty) {
-        // Not rotated: the token the sign-out revokes is still the live one.
-        return (end: ServerSessionEnd.ended, error: null);
-      }
-      return _revokeClientRefreshToken(rotatedRefreshToken, clientId);
+      // Not rotated: the refresh token the sign-out revokes is still the live one.
+      final refreshEnd =
+          rotatedRefreshToken == null || rotatedRefreshToken.isEmpty
+          ? (end: ServerSessionEnd.ended, error: null)
+          : await _revokeClientRefreshToken(rotatedRefreshToken, clientId);
+      final accessEnd = accessToken.isEmpty
+          ? (end: ServerSessionEnd.ended, error: null)
+          : await _revokeClientRefreshToken(
+              accessToken,
+              clientId,
+              tokenTypeHint: 'access_token',
+            );
+      return refreshEnd.end == ServerSessionEnd.ended ? accessEnd : refreshEnd;
     }
     return _logoutFirstParty(accessToken);
   }
@@ -1894,22 +2211,32 @@ class RakomiAuth extends ChangeNotifier {
   /// End, best effort and without waiting, the tokens of an answer this SDK
   /// clears or never stores while no sign-out covers them (it ran after the
   /// local clear): left alone they would stay valid until they expire. A
-  /// client session revokes [refreshToken] (RFC 7009); a first-party session
-  /// logs out with [accessToken]. A first-party answer without an access token
+  /// client session revokes [refreshToken], then [accessToken] (RFC 7009); a
+  /// first-party session logs out with [accessToken]. A first-party answer without an access token
   /// cannot be ended: the API has no first-party endpoint that takes the
   /// refresh token.
-  void _endUnusedTokens({
+  Future<void> _endUnusedTokens({
     required String? clientId,
     required String? accessToken,
     required String? refreshToken,
+    bool? dpopBound,
   }) {
     if (clientId != null && clientId.isNotEmpty) {
-      if (refreshToken == null || refreshToken.isEmpty) return;
-      unawaited(_revokeClientRefreshToken(refreshToken, clientId));
-      return;
+      return () async {
+        if (refreshToken != null && refreshToken.isNotEmpty) {
+          await _revokeClientRefreshToken(refreshToken, clientId);
+        }
+        if (accessToken != null && accessToken.isNotEmpty) {
+          await _revokeClientRefreshToken(
+            accessToken,
+            clientId,
+            tokenTypeHint: 'access_token',
+          );
+        }
+      }();
     }
-    if (accessToken == null || accessToken.isEmpty) return;
-    unawaited(_logoutFirstParty(accessToken));
+    if (accessToken == null || accessToken.isEmpty) return Future<void>.value();
+    return _logoutFirstParty(accessToken, bound: dpopBound);
   }
 
   /// One refresh with the 5xx policy: a status for which
@@ -1943,12 +2270,14 @@ class RakomiAuth extends ChangeNotifier {
     final dpopErr = e.dpopError;
     if (dpopErr != null) {
       if (dpopErr.errorClass != DpopRefreshErrorClass.network) return null;
+      // The request never left: the token was not presented, nothing to retry.
+      if (dpopErr.requestNotSent) return null;
       final s = dpopErr.statusCode;
       // A network-class failure without a status is a transport failure.
       if (s == null) return _noResponseStatus;
       return isRefreshRetryOnceStatus(s) ? s : null;
     }
-    if (e.networkFailure) return _noResponseStatus;
+    if (e.networkFailure) return e.requestNotSent ? null : _noResponseStatus;
     return isRefreshRetryOnceStatus(e.statusCode) ? e.statusCode : null;
   }
 
@@ -1983,11 +2312,33 @@ class RakomiAuth extends ChangeNotifier {
     final clientId = (storedClientId == null || storedClientId.isEmpty)
         ? null
         : storedClientId;
-    final endpoint = clientId != null
-        ? '$apiBaseUrl/oauth/token'
-        : '$apiBaseUrl/v1/auth/refresh';
+    final String endpoint;
+    if (clientId != null) {
+      try {
+        endpoint = (await issuerEndpoint('token_endpoint')).toString();
+      } on SdkError {
+        // No trusted token endpoint: nothing is sent, so the refresh token is
+        // kept and the refresh fails like a request that never left.
+        return const _RefreshExchange(
+          statusCode: _noResponseStatus,
+          networkFailure: true,
+          requestNotSent: true,
+        );
+      }
+    } else {
+      endpoint = '$apiBaseUrl/v1/auth/refresh';
+    }
     // The refresh token of a 2xx answer without an access token, if readable.
     String? unusableAnswerRefreshToken;
+    // The connectivity flag BEFORE the send: a request that fails while the
+    // device was offline never left, so the token is kept (see
+    // `isRequestNeverSent`).
+    var offline = false;
+    try {
+      offline = !(await adapter.online);
+    } catch (_) {
+      /* unknown: no proof */
+    }
 
     // The poster performs ONE HTTP attempt: optionally with a `DPoP` proof header.
     // It captures clock skew, reads the `DPoP-Nonce` response header, and decodes
@@ -2002,16 +2353,28 @@ class RakomiAuth extends ChangeNotifier {
       );
       try {
         response = clientId != null
-            ? await _http.postForm(Uri.parse(endpoint), <String, String>{
-                'grant_type': 'refresh_token',
-                'refresh_token': refreshToken,
-                'client_id': clientId,
-              }, headers: headers)
-            : await _http.postJson(Uri.parse(endpoint), <String, Object?>{
-                'refresh_token': refreshToken,
-              }, headers: headers);
-      } catch (_) {
-        return const TokenPostResult(statusCode: 0, networkFailure: true);
+            ? await _http.postForm(
+                Uri.parse(endpoint),
+                <String, String>{
+                  'grant_type': 'refresh_token',
+                  'refresh_token': refreshToken,
+                  'client_id': clientId,
+                },
+                headers: headers,
+                timeout: _refreshTimeout,
+              )
+            : await _http.postJson(
+                Uri.parse(endpoint),
+                <String, Object?>{'refresh_token': refreshToken},
+                headers: headers,
+                timeout: _refreshTimeout,
+              );
+      } catch (e) {
+        return TokenPostResult(
+          statusCode: 0,
+          networkFailure: true,
+          requestNotSent: isRequestNeverSent(e, offline: offline),
+        );
       }
       _captureClockSkew(response);
       final nonce = response.headers['dpop-nonce'];
@@ -2060,9 +2423,10 @@ class RakomiAuth extends ChangeNotifier {
       // shape (status + parsed 200 body) so downstream verify/persist is identical.
       final result = await post(refreshToken: refreshToken);
       if (result.networkFailure) {
-        return const _RefreshExchange(
+        return _RefreshExchange(
           statusCode: _noResponseStatus,
           networkFailure: true,
+          requestNotSent: result.requestNotSent,
         );
       }
       // Still let the session observe a Bearer issuance so a
@@ -2103,12 +2467,34 @@ class RakomiAuth extends ChangeNotifier {
     if (r.tokenType != null) 'token_type': r.tokenType,
   };
 
-  Future<bool> _verifyToken(String token, {String? expectedAudience}) async {
+  /// [requireAccessTokenTyp]: the token must be an access token (`typ`
+  /// `at+jwt`, RFC 9068 §4); `false` only for the OIDC ID token.
+  Future<bool> _verifyToken(
+    String token, {
+    String? expectedAudience,
+    bool requireAccessTokenTyp = true,
+  }) async =>
+      await _verifyTokenVerdict(
+        token,
+        expectedAudience: expectedAudience,
+        requireAccessTokenTyp: requireAccessTokenTyp,
+      ) ==
+      _TokenVerdict.verified;
+
+  /// [_verifyToken] that tells a refusal from signing keys that could not be
+  /// fetched (no answer, a non-2xx one, a timeout): the latter refuses
+  /// nothing, so no session is ended for it.
+  Future<_TokenVerdict> _verifyTokenVerdict(
+    String token, {
+    String? expectedAudience,
+    bool requireAccessTokenTyp = true,
+  }) async {
     try {
-      var keys = await jwksCache.getKeys();
+      var keys = await _signingKeys();
       final verifier = JwtVerifier(
         expectedIssuer: issuer,
         expectedAudience: expectedAudience ?? audience,
+        requireAccessTokenTyp: requireAccessTokenTyp,
       );
       var result = verifier.verify(
         token: token,
@@ -2118,30 +2504,64 @@ class RakomiAuth extends ChangeNotifier {
       if (result is JwtVerifyError &&
           result.reason == JwtVerifyErrorReason.kidMiss) {
         await jwksCache.invalidate();
-        keys = await jwksCache.getKeys(forceRefresh: true);
+        keys = await _signingKeys(forceRefresh: true);
         result = verifier.verify(
           token: token,
           jwks: keys,
           clockSkewMs: _clockSkewMs,
         );
       }
-      return result is JwtVerifyOk;
+      return result is JwtVerifyOk
+          ? _TokenVerdict.verified
+          : _TokenVerdict.refused;
+    } on _KeysUnavailable {
+      return _TokenVerdict.keysUnavailable;
     } catch (_) {
-      return false;
+      return _TokenVerdict.refused;
+    }
+  }
+
+  /// The issuer's signing keys. A document that names another issuer or cannot
+  /// be read is rethrown (a refusal); any other failure of the fetch (a
+  /// transport exception of any kind: `ClientException`, `SocketException`, a
+  /// TLS or pinning `HandshakeException`, a timeout) is [_KeysUnavailable], as
+  /// the refresh POST treats every transport exception as a network failure.
+  Future<Map<String, VerificationKey>> _signingKeys({
+    bool forceRefresh = false,
+  }) async {
+    try {
+      return await jwksCache.getKeys(forceRefresh: forceRefresh);
+    } on IssuerMismatchException {
+      rethrow;
+    } on FormatException {
+      rethrow;
+    } catch (_) {
+      throw const _KeysUnavailable();
     }
   }
 
   /// OpenID Connect Core §3.1.3.7 checks of a code exchange's ID token
   /// beyond signature and `iss`: `aud` names [clientId], `exp` is present,
   /// `azp` is [clientId] when `aud` names more than one party (and whenever
-  /// `azp` is present), `sub` is the access token's. `nonce` is not checked:
-  /// the SDK sends none (PKCE binds the code to this flow).
-  Future<bool> _verifyIdToken(
+  /// `azp` is present), `sub` is the access token's. The `nonce` of a
+  /// browser sign-in is checked by [_nonceFailure].
+  Future<_TokenVerdict> _verifyIdToken(
     String idToken,
     String clientId,
     String accessToken,
   ) async {
-    if (!await _verifyToken(idToken, expectedAudience: clientId)) return false;
+    final verdict = await _verifyTokenVerdict(
+      idToken,
+      expectedAudience: clientId,
+      requireAccessTokenTyp: false,
+    );
+    if (verdict != _TokenVerdict.verified) return verdict;
+    return _idTokenClaimsHold(idToken, clientId, accessToken)
+        ? _TokenVerdict.verified
+        : _TokenVerdict.refused;
+  }
+
+  bool _idTokenClaimsHold(String idToken, String clientId, String accessToken) {
     try {
       final payload = _decodeJwtPayload(idToken);
       final aud = payload['aud'];
@@ -2159,6 +2579,36 @@ class RakomiAuth extends ChangeNotifier {
     } catch (_) {
       return false;
     }
+  }
+
+  /// OpenID Connect Core §3.1.3.7 step 11: the (already verified) ID token's
+  /// `nonce` claim equals the [nonce] the authorization request sent,
+  /// compared in constant time. `null` when it does.
+  String? _nonceFailure(String idToken, String nonce) {
+    final Object? claim;
+    try {
+      claim = _decodeJwtPayload(idToken)['nonce'];
+    } catch (_) {
+      return 'id_token_nonce_mismatch';
+    }
+    return claim is String && constantTimeStringEquals(claim, nonce)
+        ? null
+        : 'id_token_nonce_mismatch';
+  }
+
+  /// OpenID Connect Core §3.1.2.1 / §3.1.3.7: the (already verified) ID
+  /// token's `auth_time` against the requested [maxAge], on the
+  /// server-corrected clock. `null` when it satisfies the request.
+  String? _authTimeFailure(String idToken, int maxAge) {
+    final Object? authTime;
+    try {
+      authTime = _decodeJwtPayload(idToken)['auth_time'];
+    } catch (_) {
+      return 'id_token_auth_time_missing';
+    }
+    final now =
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 + _clockSkewMs ~/ 1000;
+    return authTimeMaxAgeFailure(authTime, maxAge, now);
   }
 
   Map<String, Object?> _decodeJwtPayload(String token) {
@@ -2192,9 +2642,25 @@ class RakomiAuth extends ChangeNotifier {
     try {
       final token = _accessToken;
       if (token == null) return;
+      final Map<String, String> headers;
+      try {
+        headers = await _accessTokenHeaders(
+          'GET',
+          '$apiBaseUrl/v1/auth/me',
+          token,
+        );
+      } catch (_) {
+        // No proof, no request: never a Bearer call for a bound token.
+        _emit(
+          AuthEventType.userUpdated,
+          AuthEventSeverity.warning,
+          errorMessage: 'dpop_prover_unavailable',
+        );
+        return;
+      }
       final r = await _http.getJson(
         Uri.parse('$apiBaseUrl/v1/auth/me'),
-        headers: <String, String>{'Authorization': 'Bearer $token'},
+        headers: headers,
       );
       if (r.statusCode == 200) {
         _user = User.fromJson(decodeJsonBody(r));
@@ -2235,12 +2701,15 @@ class RakomiAuth extends ChangeNotifier {
     required String password,
   }) async {
     try {
+      final dpop = await signInHeaders('$apiBaseUrl/v1/auth/login');
+      if (dpop.error != null) return _emitErrorState(dpop.error!);
       final r = await _http.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/login'),
         <String, Object?>{'email': email, 'password': password},
-        headers: _apiKeyHeaders(),
+        headers: dpop.headers,
       );
       _captureClockSkew(r);
+      if (dpopProofRejected(r)) return _emitErrorState(dpopProofRejectedError);
       if (r.statusCode == 401) {
         return _emitErrorState(
           const SdkError(
@@ -2272,7 +2741,7 @@ class RakomiAuth extends ChangeNotifier {
           ),
         );
       }
-      return _completeSignIn(body);
+      return _completeSignIn(body, dpopProofSent: dpop.dpopProof);
     } catch (e) {
       return _emitErrorState(
         SdkError(
@@ -2352,16 +2821,42 @@ class RakomiAuth extends ChangeNotifier {
   /// `null` for tokens from a first-party `/v1/auth/*` endpoint. The API
   /// refreshes a client's session only at `/oauth/token` with that
   /// `client_id`, so a wrong value ends the session at its first refresh.
+  ///
+  /// [nonce] is the `nonce` the authorization request carried (OpenID Connect
+  /// Core §3.1.2.1): the verified ID token is then required and its `nonce`
+  /// claim must equal it, otherwise [SdkErrorCode.signInFailed]
+  /// (`id_token_missing`, `id_token_nonce_mismatch`) and the refresh and
+  /// access tokens are revoked.
+  ///
+  /// [maxAge] is the `max_age` the authorization request carried (OpenID
+  /// Connect Core §3.1.2.1, §3.1.3.7): the verified ID token is then required
+  /// and its `auth_time` must be within [maxAge] (5 minutes for `0`, the
+  /// window the server applies to it) plus one minute, and not more than one
+  /// minute in the future, otherwise [SdkErrorCode.signInFailed]
+  /// (`id_token_missing`, `id_token_auth_time_missing`,
+  /// `id_token_auth_time_too_old`, `id_token_auth_time_future`) and the
+  /// refresh and access tokens are revoked.
+  ///
+  /// [dpopProofSent] says the request that returned [body] carried a DPoP proof
+  /// (RFC 9449). The session is then bound only when the response's
+  /// `token_type` is `DPoP`; a `Bearer` answer to a proof is a downgrade
+  /// (`DpopSession.isDowngraded`, `onDowngrade`).
   Future<AuthState> completeSignIn(
     Map<String, Object?> body, {
     required String? oauthClientId,
     String? expectedEmail,
     Future<bool> Function(User to)? confirmAccountSwitch,
+    String? nonce,
+    int? maxAge,
+    bool dpopProofSent = false,
   }) => _completeSignIn(
     body,
     oauthClientId: oauthClientId,
     expectedEmail: expectedEmail,
     confirmAccountSwitch: confirmAccountSwitch,
+    nonce: nonce,
+    maxAge: maxAge,
+    dpopProofSent: dpopProofSent,
   );
 
   Future<AuthState> _completeSignIn(
@@ -2369,17 +2864,29 @@ class RakomiAuth extends ChangeNotifier {
     String? oauthClientId,
     String? expectedEmail,
     Future<bool> Function(User to)? confirmAccountSwitch,
+    String? nonce,
+    int? maxAge,
+    bool dpopProofSent = false,
   }) async {
     final access = body['access_token'] as String?;
     final refresh = body['refresh_token'] as String?;
+    // Bound state comes only from the response's `token_type`. It is recorded
+    // on the shared DPoP session only once the sign-in is accepted (below): a
+    // refused sign-in leaves an older live session's state alone. Tokens that
+    // are refused are ended with the proof they need, from this flag.
+    final issuedBound =
+        _dpopSession != null && dpopProofSent && body['token_type'] == 'DPoP';
     if (access == null || refresh == null) {
       // Whatever half the server issued is ended, not left valid.
-      _endUnusedTokens(
-        clientId: oauthClientId,
-        accessToken: access,
-        refreshToken: refresh,
+      unawaited(
+        _endUnusedTokens(
+          clientId: oauthClientId,
+          accessToken: access,
+          refreshToken: refresh,
+          dpopBound: issuedBound,
+        ),
       );
-      return _emitErrorState(
+      return _failSignIn(
         const SdkError(
           code: SdkErrorCode.signInFailed,
           reason: SdkErrorReason.unknown,
@@ -2393,14 +2900,24 @@ class RakomiAuth extends ChangeNotifier {
     // verifies or writes ends it (checked after every await below); the
     // previous session ending on its own refresh meanwhile does not.
     final explicitEnds = _explicitEnds;
-    if (!await _verifyToken(access)) {
+    final attempt = ++_signInAttempts;
+    final accessVerdict = await _verifyTokenVerdict(access);
+    if (accessVerdict == _TokenVerdict.keysUnavailable) {
+      // The signing keys could not be fetched: a network failure, not a
+      // refusal of these tokens, so nothing is ended; the sign-in fails.
+      return _failSignIn(_signingKeysUnavailable);
+    }
+    if (accessVerdict != _TokenVerdict.verified) {
       // The tokens are never stored; left alone they would stay valid.
-      _endUnusedTokens(
-        clientId: oauthClientId,
-        accessToken: access,
-        refreshToken: refresh,
+      unawaited(
+        _endUnusedTokens(
+          clientId: oauthClientId,
+          accessToken: access,
+          refreshToken: refresh,
+          dpopBound: issuedBound,
+        ),
       );
-      return _emitErrorState(
+      return _failSignIn(
         const SdkError(
           code: SdkErrorCode.signInFailed,
           reason: SdkErrorReason.unknown,
@@ -2424,10 +2941,13 @@ class RakomiAuth extends ChangeNotifier {
       }
       if (refusal != null) {
         // Never stored; the session the server created is ended.
-        _endUnusedTokens(
-          clientId: oauthClientId,
-          accessToken: access,
-          refreshToken: refresh,
+        unawaited(
+          _endUnusedTokens(
+            clientId: oauthClientId,
+            accessToken: access,
+            refreshToken: refresh,
+            dpopBound: issuedBound,
+          ),
         );
         return _refuse(_magicLinkRefused(refusal));
       }
@@ -2440,18 +2960,62 @@ class RakomiAuth extends ChangeNotifier {
         oauthClientId != null && rawIdToken is String && rawIdToken.isNotEmpty
         ? rawIdToken
         : null;
-    if (idToken != null &&
-        !await _verifyIdToken(idToken, oauthClientId!, access)) {
-      // The server issued a refresh token the SDK will not keep; left alone it
-      // would stay valid until it expires.
-      unawaited(_revokeClientRefreshToken(refresh, oauthClientId));
-      return _emitErrorState(
+    final idTokenVerdict = idToken == null
+        ? _TokenVerdict.verified
+        : await _verifyIdToken(idToken, oauthClientId!, access);
+    if (idTokenVerdict == _TokenVerdict.keysUnavailable) {
+      return _failSignIn(_signingKeysUnavailable);
+    }
+    if (idTokenVerdict != _TokenVerdict.verified) {
+      // The server issued tokens the SDK will not keep; left alone they would
+      // stay valid until they expire.
+      return _refuseAfterRevoking(
         const SdkError(
           code: SdkErrorCode.signInFailed,
           reason: SdkErrorReason.unknown,
           errorMessage: 'id_token_verify_failed',
         ),
+        access: access,
+        refresh: refresh,
+        // Refused only when an ID token was read, which needs a client.
+        clientId: oauthClientId!,
+        attempt: attempt,
+        explicitEnds: explicitEnds,
       );
+    }
+    // With a nonce or max_age requested the ID token is required; its nonce is
+    // checked before its auth_time.
+    final failure = nonce == null && maxAge == null
+        ? null
+        : idToken == null
+        ? 'id_token_missing'
+        : (nonce == null ? null : _nonceFailure(idToken, nonce)) ??
+              (maxAge == null ? null : _authTimeFailure(idToken, maxAge));
+    if (failure != null) {
+      final error = SdkError(
+        code: SdkErrorCode.signInFailed,
+        reason: SdkErrorReason.unknown,
+        errorMessage: failure,
+      );
+      if (oauthClientId != null) {
+        return _refuseAfterRevoking(
+          error,
+          access: access,
+          refresh: refresh,
+          clientId: oauthClientId,
+          attempt: attempt,
+          explicitEnds: explicitEnds,
+        );
+      }
+      unawaited(
+        _endUnusedTokens(
+          clientId: null,
+          accessToken: access,
+          refreshToken: refresh,
+          dpopBound: issuedBound,
+        ),
+      );
+      return _failSignIn(error);
     }
     // The previous session may be ending locally (its refresh was refused):
     // that clear finishes before anything of this session is written. A clear
@@ -2468,27 +3032,41 @@ class RakomiAuth extends ChangeNotifier {
       }
     }
     if (explicitEnds != _explicitEnds) {
-      return _signInEndedMeanwhile(access, refresh, oauthClientId);
+      return _signInEndedMeanwhile(
+        access,
+        refresh,
+        oauthClientId,
+        dpopBound: issuedBound,
+      );
     }
     // Verified: the new session replaces the stored one before the first
     // write, so a refresh of the old one still in flight stores nothing over
     // it (and ends the tokens it got).
     final epoch = ++_sessionEpoch;
+    await _dpopSession?.observeTokenType(
+      body['token_type'] as String?,
+      attachedProof: dpopProofSent,
+    );
     try {
       // The client marker goes first, so a stored refresh token is never
       // paired with another session's marker; if it cannot be written the
       // refresh token is not stored either.
       await adapter.storageDelete(oauthClientIdKey(tenantId));
       await adapter.storageDelete(idTokenKey(tenantId));
+      await adapter.storageDelete(dpopJktKey(tenantId));
       if (oauthClientId != null) {
         await adapter.storageWrite(oauthClientIdKey(tenantId), oauthClientId);
       }
       if (idToken != null) {
         await adapter.storageWrite(idTokenKey(tenantId), idToken);
       }
+      // The binding goes before the refresh token: a stored token is never
+      // paired with another session's (or no) binding.
+      await _storeDpopBinding();
       await adapter.storageWrite(refreshTokenKey(tenantId), refresh);
     } catch (e) {
       await adapter.storageDelete(refreshTokenKey(tenantId));
+      await adapter.storageDelete(dpopJktKey(tenantId));
       return _emitErrorState(
         SdkError(
           code: SdkErrorCode.storageError,
@@ -2506,8 +3084,14 @@ class RakomiAuth extends ChangeNotifier {
         await adapter.storageDelete(refreshTokenKey(tenantId));
         await adapter.storageDelete(oauthClientIdKey(tenantId));
         await adapter.storageDelete(idTokenKey(tenantId));
+        await adapter.storageDelete(dpopJktKey(tenantId));
       }
-      return _signInEndedMeanwhile(access, refresh, oauthClientId);
+      return _signInEndedMeanwhile(
+        access,
+        refresh,
+        oauthClientId,
+        dpopBound: issuedBound,
+      );
     }
     // A new session from sign-in: any restore left pending by a transiently
     // failed cold start is moot, and a Retry-After hold that applied to the
@@ -2525,51 +3109,185 @@ class RakomiAuth extends ChangeNotifier {
     return _state;
   }
 
+  /// The refusal of a sign-in whose issued refresh and access tokens are
+  /// revoked first: returned once both revocations answered, or after [refusedSignInRevokeWait]
+  /// (the revocation goes on); a revocation that fails is not reported in its
+  /// place, but the refusal's `signInFailed` event says how it went
+  /// (metadata `issuedTokens`: `ended`, `notConfirmed` with
+  /// `issuedTokensError`, or `pending`). A sign-in that a newer sign-in or a
+  /// sign-out overtook meanwhile reports the refusal on `events` and returns
+  /// it without replacing the newer state.
+  Future<AuthState> _refuseAfterRevoking(
+    SdkError error, {
+    required String access,
+    required String refresh,
+    required String clientId,
+    required int attempt,
+    required int explicitEnds,
+  }) async {
+    // RFC 7009: the refresh token (ending it ends the session), then the
+    // access token, each with its `token_type_hint`. The outcome reported is
+    // the refresh token's unless it ended, then the access token's.
+    Future<({ServerSessionEnd end, SdkError? error})> revokeBoth() async {
+      final refreshEnd = await _revokeClientRefreshToken(refresh, clientId);
+      final accessEnd = await _revokeClientRefreshToken(
+        access,
+        clientId,
+        tokenTypeHint: 'access_token',
+      );
+      return refreshEnd.end == ServerSessionEnd.ended ? accessEnd : refreshEnd;
+    }
+
+    Map<String, Object?> metadata;
+    try {
+      final revoked = await revokeBoth().timeout(refusedSignInRevokeWait);
+      metadata = <String, Object?>{
+        'issuedTokens': revoked.end.name,
+        if (revoked.error != null)
+          'issuedTokensError':
+              revoked.error!.errorMessage ?? revoked.error!.code.name,
+      };
+    } on TimeoutException {
+      // Still running; the refusal does not wait for it.
+      metadata = const <String, Object?>{'issuedTokens': 'pending'};
+    }
+    if (attempt != _signInAttempts || explicitEnds != _explicitEnds) {
+      return _refuse(error, metadata: metadata);
+    }
+    return _failSignIn(error, metadata: metadata);
+  }
+
   /// A sign-in whose session ended (a sign-out) before it was published: no
   /// session, no error state over the sign-out, and the tokens the server
   /// issued are ended (revoked for a client session, logged out otherwise).
   Future<AuthState> _signInEndedMeanwhile(
     String access,
     String refresh,
-    String? oauthClientId,
-  ) async {
+    String? oauthClientId, {
+    bool dpopBound = false,
+  }) async {
     _emit(
       AuthEventType.signInFailed,
       AuthEventSeverity.info,
       errorMessage: 'session_ended_during_sign_in',
     );
     if (oauthClientId != null) {
-      unawaited(_revokeClientRefreshToken(refresh, oauthClientId));
+      unawaited(() async {
+        await _revokeClientRefreshToken(refresh, oauthClientId);
+        await _revokeClientRefreshToken(
+          access,
+          oauthClientId,
+          tokenTypeHint: 'access_token',
+        );
+      }());
     } else {
-      unawaited(_logoutFirstParty(access));
+      unawaited(_logoutFirstParty(access, bound: dpopBound));
     }
     return _state;
+  }
+
+  /// Writes the thumbprint of the key the session is bound to (cleared when it
+  /// is not bound), so a restart restores the binding.
+  Future<void> _storeDpopBinding() async {
+    final session = _dpopSession;
+    final jkt = session?.boundJkt;
+    if (session != null && session.isBound && jkt != null) {
+      await adapter.storageWrite(dpopJktKey(tenantId), jkt);
+    } else {
+      await adapter.storageDelete(dpopJktKey(tenantId));
+    }
+  }
+
+  /// Checks a stored session's DPoP binding against the key of this run.
+  /// `null` when the session is not bound, or its key is back; otherwise the
+  /// error that ends it ([SdkErrorReason.dpopKeyLost]).
+  Future<SdkError?> _dpopBindingLoss() async {
+    final persisted = await adapter.storageRead(dpopJktKey(tenantId));
+    if (persisted == null || persisted.isEmpty) return null;
+    final session = _dpopSession;
+    if (session == null) {
+      return const SdkError(
+        code: SdkErrorCode.refreshFailed,
+        reason: SdkErrorReason.dpopKeyLost,
+        errorMessage: 'dpop_not_configured',
+      );
+    }
+    if (session.isBound && session.boundJkt == persisted) return null;
+    if (await session.restoreBound(persisted)) return null;
+    return const SdkError(
+      code: SdkErrorCode.refreshFailed,
+      reason: SdkErrorReason.dpopKeyLost,
+      errorMessage: 'dpop_key_lost',
+    );
+  }
+
+  /// Deletes the DPoP key and forgets the binding, once the session it
+  /// belonged to is over. A newer session (the epoch moved on) keeps its key.
+  /// A key that cannot be deleted is reported on `events`.
+  Future<void> _endDpopKey(int epoch) async {
+    final session = _dpopSession;
+    if (session == null || epoch != _sessionEpoch) return;
+    try {
+      await session.endSession();
+    } catch (e) {
+      _emit(
+        AuthEventType.signedOut,
+        AuthEventSeverity.warning,
+        errorMessage: 'dpop_key_delete_failed',
+      );
+    }
   }
 
   /// `POST /v1/auth/logout` is `jwtAuth()`-guarded and reads NOTHING from
   /// the body (session/user come from the access token the middleware
   /// verified). A DPoP-bound access token travels as `DPoP` with a fresh
   /// proof per attempt.
+  ///
+  /// [bound] says the token is DPoP-bound; by default the session's state.
   Future<({ServerSessionEnd end, SdkError? error})> _logoutFirstParty(
-    String accessToken,
-  ) {
+    String accessToken, {
+    bool? bound,
+  }) {
     final url = '$apiBaseUrl/v1/auth/logout';
     return _endServerSessionWithRetry(() async {
-      var headers = <String, String>{'Authorization': 'Bearer $accessToken'};
-      final session = _dpopSession;
-      if (session != null && session.isBound) {
-        final proof = await session.resolveProof('POST', url);
-        headers = <String, String>{
-          'Authorization': 'DPoP $accessToken',
-          'DPoP': proof,
-        };
-      }
+      final headers = await _accessTokenHeaders(
+        'POST',
+        url,
+        accessToken,
+        bound: bound,
+      );
       return _http.postJson(
         Uri.parse(url),
         const <String, Object?>{},
         headers: headers,
       );
     });
+  }
+
+  /// `Authorization` (and `DPoP`) headers of a request that presents
+  /// [accessToken]: `Bearer` for an unbound session; for a bound one
+  /// `DPoP <token>` and a fresh proof for [method] + [url] carrying the token's
+  /// `ath` (RFC 9449 §4.2, §7.1). A proof that cannot be built throws: the
+  /// request is never sent as Bearer.
+  Future<Map<String, String>> _accessTokenHeaders(
+    String method,
+    String url,
+    String accessToken, {
+    bool? bound,
+  }) async {
+    final session = _dpopSession;
+    if (session != null && (bound ?? session.isBound)) {
+      final proof = await session.resolveAccessTokenProof(
+        method,
+        url,
+        accessToken: accessToken,
+      );
+      return <String, String>{
+        'Authorization': 'DPoP $accessToken',
+        'DPoP': proof,
+      };
+    }
+    return <String, String>{'Authorization': 'Bearer $accessToken'};
   }
 
   /// RFC 7009 revocation of an OAuth client session's refresh token at the
@@ -2579,47 +3297,15 @@ class RakomiAuth extends ChangeNotifier {
   /// revocation endpoint is reported, never replaced by a guessed URL.
   Future<({ServerSessionEnd end, SdkError? error})> _revokeClientRefreshToken(
     String refreshToken,
-    String clientId,
-  ) {
+    String clientId, {
+    String tokenTypeHint = 'refresh_token',
+  }) {
     return _endServerSessionWithRetry(() async {
-      final Map<String, Object?> metadata;
-      try {
-        metadata = await _issuerMetadata();
-      } on IssuerMismatchException catch (e) {
-        // A document of another issuer is a refusal, not an outage.
-        throw SdkError(
-          code: SdkErrorCode.invalidConfig,
-          reason: SdkErrorReason.unknown,
-          errorMessage: 'discovery_untrusted',
-          cause: e,
-        );
-      } on FormatException catch (e) {
-        throw SdkError(
-          code: SdkErrorCode.invalidConfig,
-          reason: SdkErrorReason.unknown,
-          errorMessage: 'discovery_untrusted',
-          cause: e,
-        );
-      } catch (e) {
-        // Offline or an error status: retried as a transport failure.
-        throw SdkError(
-          code: SdkErrorCode.networkError,
-          reason: SdkErrorReason.network,
-          errorMessage: 'discovery_unavailable',
-          cause: e,
-        );
-      }
-      final endpoint = metadata['revocation_endpoint'];
-      if (endpoint is! String || endpoint.isEmpty) {
-        throw const SdkError(
-          code: SdkErrorCode.invalidConfig,
-          reason: SdkErrorReason.unknown,
-          errorMessage: 'revocation_endpoint_missing',
-        );
-      }
-      return _http.postForm(Uri.parse(endpoint), <String, String>{
+      // Offline or an error status is retried as a transport failure.
+      final endpoint = await issuerEndpoint('revocation_endpoint');
+      return _http.postForm(endpoint, <String, String>{
         'token': refreshToken,
-        'token_type_hint': 'refresh_token',
+        'token_type_hint': tokenTypeHint,
         'client_id': clientId,
       });
     });
@@ -2676,16 +3362,43 @@ class RakomiAuth extends ChangeNotifier {
     completer.completeError(err);
   }
 
-  Future<void> _localSignOut() {
-    final run = _clearLocalSession();
+  /// Ends the session when the access token expires, after a refresh whose
+  /// outcome is unknown: the refresh token is dropped (never presented again),
+  /// the access token serves until it expires. With no live access token the
+  /// session ends now.
+  Future<void> _endAtAccessExpiry(int epoch) async {
+    final session = _session;
+    final remaining = session == null
+        ? Duration.zero
+        : session.expiresAt.difference(DateTime.now());
+    if (remaining <= Duration.zero) {
+      await _localSignOut();
+      return;
+    }
+    await adapter.storageDelete(refreshTokenKey(tenantId));
+    _staleEndTimer?.cancel();
+    _staleEndTimer = Timer(remaining, () {
+      if (epoch == _sessionEpoch) unawaited(_localSignOut());
+    });
+  }
+
+  Timer? _staleEndTimer;
+
+  /// Clears the local session; completes with the epoch it cleared, so a
+  /// caller ends the DPoP key of that session and never of one signed in
+  /// while the storage deletes were awaited.
+  Future<int> _localSignOut({bool endDpopKey = true}) {
+    final run = _clearLocalSession(endDpopKey: endDpopKey);
     _localSignOutRunning = run;
     return run.whenComplete(() {
       if (identical(_localSignOutRunning, run)) _localSignOutRunning = null;
     });
   }
 
-  Future<void> _clearLocalSession() async {
-    _sessionEpoch++;
+  Future<int> _clearLocalSession({required bool endDpopKey}) async {
+    final epoch = ++_sessionEpoch;
+    _staleEndTimer?.cancel();
+    _staleEndTimer = null;
     _restorePending = false;
     _accessToken = null;
     _session = null;
@@ -2693,6 +3406,7 @@ class RakomiAuth extends ChangeNotifier {
     await adapter.storageDelete(refreshTokenKey(tenantId));
     await adapter.storageDelete(oauthClientIdKey(tenantId));
     await adapter.storageDelete(idTokenKey(tenantId));
+    await adapter.storageDelete(dpopJktKey(tenantId));
     await adapter.storageDelete(userKey(tenantId));
     await adapter.storageDelete(sessionKey(tenantId));
     await adapter.storageDelete(magicLinkPendingKey(tenantId));
@@ -2702,13 +3416,19 @@ class RakomiAuth extends ChangeNotifier {
     // only nuke this tenant's data.
     await jwksCache.invalidate();
     _setState(const AuthStateUnauthenticated());
+    if (endDpopKey) await _endDpopKey(epoch);
+    return epoch;
   }
 
-  AuthStateError _emitErrorState(SdkError error) {
+  AuthStateError _emitErrorState(
+    SdkError error, {
+    Map<String, Object?>? metadata,
+  }) {
     _emit(
       AuthEventType.signInFailed,
       AuthEventSeverity.security,
       errorMessage: error.toString(),
+      metadata: metadata,
     );
     final s = AuthStateError(error);
     _setState(s);
@@ -2729,6 +3449,33 @@ class RakomiAuth extends ChangeNotifier {
   /// Internal seam — exposed to extensions (oauth, mfa). NOT part of the
   /// public surface.
   void setState(AuthState s) => _setState(s);
+
+  /// Internal seam — a failed sign-in (cancelled, refused, an error answer).
+  /// A signed-in session stays as it was: the failure is returned to the
+  /// caller and reported on `events` (unless the caller [reported] it);
+  /// without one the state is the error.
+  void failSignIn(AuthStateError state, {bool reported = false}) {
+    if (_state is AuthStateAuthenticated) {
+      if (!reported) {
+        _emit(
+          AuthEventType.signInFailed,
+          AuthEventSeverity.security,
+          errorMessage: state.error.toString(),
+        );
+      }
+      return;
+    }
+    _setState(state);
+  }
+
+  /// [_emitErrorState] for a sign-in refused before its session replaced the
+  /// one there: a signed-in session stays (see [failSignIn]).
+  AuthStateError _failSignIn(
+    SdkError error, {
+    Map<String, Object?>? metadata,
+  }) => _state is AuthStateAuthenticated
+      ? _refuse(error, metadata: metadata)
+      : _emitErrorState(error, metadata: metadata);
 
   /// Internal seam — exposed to the oauth extension. NOT part of the public
   /// surface. Whether the issuer's discovery document announces RFC 9207
@@ -2768,6 +3515,8 @@ class RakomiAuth extends ChangeNotifier {
 
   @override
   void dispose() {
+    _staleEndTimer?.cancel();
+    _staleEndTimer = null;
     _statesController.close();
     _eventsController.close();
     super.dispose();
@@ -2858,6 +3607,7 @@ class _RefreshExchange {
     this.retryAfter,
     this.uncertainAfterStatus,
     this.networkFailure = false,
+    this.requestNotSent = false,
     this.unusableAnswerRefreshToken,
   });
 
@@ -2875,6 +3625,9 @@ class _RefreshExchange {
   /// `true` when no response arrived (a transport failure).
   final bool networkFailure;
 
+  /// `true` when [networkFailure] and the request provably never left.
+  final bool requestNotSent;
+
   /// The refresh token of a 2xx answer the SDK cannot use (no access token):
   /// the server rotated to it, so it is ended once the session is cleared.
   final String? unusableAnswerRefreshToken;
@@ -2882,3 +3635,25 @@ class _RefreshExchange {
 
 /// The status a refresh exchange carries when no response arrived.
 const int _noResponseStatus = 0;
+
+/// The outcome of a token verification.
+enum _TokenVerdict {
+  verified,
+  refused,
+
+  /// The issuer's discovery document or key set could not be fetched.
+  keysUnavailable,
+}
+
+/// A sign-in whose tokens could not be verified because the signing keys could
+/// not be fetched: nothing the server issued is ended for it.
+const _signingKeysUnavailable = SdkError(
+  code: SdkErrorCode.networkError,
+  reason: SdkErrorReason.network,
+  errorMessage: 'signing_keys_unavailable',
+);
+
+/// The signing keys could not be fetched (see `_signingKeys`).
+class _KeysUnavailable implements Exception {
+  const _KeysUnavailable();
+}

@@ -9,27 +9,26 @@ import '../auth/auth_state.dart';
 import '../auth/errors.dart';
 import '../auth/social_provider.dart';
 import '../internal/http_client.dart';
-import '../internal/version.dart';
+import 'authentication_request.dart';
 import 'oauth_state.dart';
+import 'pkce.dart' show randomNonce;
 import 'redirect_uri_shape.dart';
 
 /// OAuth/PKCE flow orchestration — standard RFC 8252 browser-based
 /// Authorization Code + PKCE (RFC 7636 S256), the SAME contract
 /// `@rakomi/react-native`'s `startSocialSignIn` uses:
 ///
-/// 1. Resolve the hosted-login `authorization_endpoint` — live OIDC
-///    discovery (`GET {apiBaseUrl}/.well-known/openid-configuration`) first,
-///    falling back to the platform's `api.` → `accounts.` host-naming
-///    convention (frozen path `/authorize`) only when discovery is
-///    unreachable. The routing host that answers `/v1/auth/*` is NOT always
-///    the host that renders a login page — sending the system browser to
-///    the wrong one lands on a JSON API response instead of a login form.
+/// 1. Read the hosted-login `authorization_endpoint` from the issuer's
+///    discovery document, whose `issuer` must equal the configured issuer
+///    (RFC 8414 §3.3). No URL is guessed: a document that cannot be read or
+///    trusted, or that names no endpoint, fails the sign-in before the
+///    browser opens.
 /// 2. Open the system browser (`RakomiNativeAdapter.launchSystemBrowser`) at
 ///    `{authorization_endpoint}?response_type=code&client_id=…&redirect_uri=
-///    …&state=…&code_challenge=…&code_challenge_method=S256&provider=…`.
+///    …&state=…&nonce=…&code_challenge=…&code_challenge_method=S256&provider=…`.
 /// 3. On the redirect callback, validate `state` (persisted, single-use,
 ///    constant-time) and the optional `iss` (RFC 9700 §4.4 mix-up defense).
-/// 4. Exchange the code at `POST {apiBaseUrl}/oauth/token`
+/// 4. Exchange the code at the same document's `token_endpoint`
 ///    (`application/x-www-form-urlencoded`, RFC 6749 §4.1.3) —
 ///    `grant_type=authorization_code`, `code`, `code_verifier`,
 ///    `redirect_uri`, `client_id`. No `X-API-Key`: a PUBLIC OAuth client
@@ -48,10 +47,22 @@ extension RakomiOAuthFlow on RakomiAuth {
   Future<AuthState> signInWithProviderImpl(
     SocialProvider provider, {
     required String redirectUri,
+    AuthenticationRequest? authentication,
   }) async {
     final id = clientId;
     if (id == null || id.isEmpty) {
-      return _failClosed('oauth_client_id_missing');
+      return _failClosed(
+        'oauth_client_id_missing',
+        reason: SdkErrorReason.notConfigured,
+      );
+    }
+    final requested = authentication ?? const AuthenticationRequest();
+    final authenticationParameters = requested.toParameters();
+    if (authenticationParameters == null) {
+      return _failClosed(
+        requested.invalidReason ?? 'max_age_invalid',
+        reason: SdkErrorReason.notConfigured,
+      );
     }
     // A claimed `https` redirect needs an `https` callback of the system
     // browser (iOS 17.4, macOS 14.4); before it the sheet never intercepts the
@@ -74,29 +85,22 @@ extension RakomiOAuthFlow on RakomiAuth {
     if (inner is! http.Client) {
       throw StateError('Adapter httpClient must be a package:http Client');
     }
-    final httpClient = RakomiHttpClient(
-      inner,
-      userAgent: rakomiFlutterUserAgent,
-    );
-
-    final resolved = await _resolveAuthorizationEndpoint(
-      httpClient,
-      apiBaseUrl,
-    );
-    final endpoint = resolved.endpoint;
-    if (endpoint == null) {
-      return _failClosed(
-        resolved.error ?? 'oauth_authorization_endpoint_unresolved',
-      );
+    final Uri base;
+    try {
+      base = await issuerEndpoint('authorization_endpoint');
+    } on SdkError catch (e) {
+      return _failClosed(e.errorMessage ?? 'authorization_endpoint_missing');
     }
 
     final persisted = PersistedOAuthState(tenantId: tenantId, adapter: adapter);
     final bundle = await persisted.begin();
+    // OpenID Connect Core §3.1.2.1 `nonce`: the ID token of this sign-in must
+    // carry it back (§3.1.3.7 step 11), checked in `completeSignIn`.
+    final nonce = randomNonce();
 
     // RFC 6749 §4.1.1 authorization request + RFC 7636 PKCE. `provider` is an
     // OPTIONAL hint (mirrors `@rakomi/sdk-core`'s `buildAuthorizationUrl`) —
     // the hosted login page renders its own picker regardless.
-    final base = Uri.parse(endpoint);
     final authorizeUrl = base.replace(
       queryParameters: <String, String>{
         ...base.queryParameters,
@@ -104,12 +108,14 @@ extension RakomiOAuthFlow on RakomiAuth {
         'client_id': id,
         'redirect_uri': redirectUri,
         'state': bundle.state,
+        'nonce': nonce,
         'code_challenge': bundle.challenge,
         'code_challenge_method': 'S256',
         // `openid` brings the ID token a later RP-initiated logout names as
         // its `id_token_hint`; the same default as the Swift SDK.
         'scope': kBrowserSignInScope,
         'provider': provider.wire,
+        ...authenticationParameters,
       },
     );
 
@@ -121,6 +127,7 @@ extension RakomiOAuthFlow on RakomiAuth {
         preferEphemeral: preferEphemeralBrowserSession,
       );
     } on Exception catch (e) {
+      await _discardBestEffort(persisted, bundle.oneTimeId);
       final msg = '$e';
       final reason =
           msg.contains('CANCELED') ||
@@ -137,7 +144,7 @@ extension RakomiOAuthFlow on RakomiAuth {
               : 'system_browser_unavailable',
         ),
       );
-      setState(state);
+      failSignIn(state, reported: true);
       emitAppState(
         AuthEventType.signInFailed,
         AuthEventSeverity.security,
@@ -152,6 +159,8 @@ extension RakomiOAuthFlow on RakomiAuth {
       oneTimeId: bundle.oneTimeId,
       redirectUri: redirectUri,
       clientId: id,
+      nonce: nonce,
+      maxAge: authentication?.maxAge,
     );
   }
 
@@ -168,7 +177,7 @@ extension RakomiOAuthFlow on RakomiAuth {
         errorMessage: errorMessage,
       ),
     );
-    setState(state);
+    failSignIn(state, reported: true);
     emitAppState(
       AuthEventType.signInFailed,
       AuthEventSeverity.warning,
@@ -183,6 +192,8 @@ extension RakomiOAuthFlow on RakomiAuth {
     required String oneTimeId,
     required String redirectUri,
     required String clientId,
+    required String nonce,
+    int? maxAge,
   }) async {
     // The answer must arrive at the redirect URI this flow sent: same scheme,
     // host, port and path (the browser matches a private-use callback on its
@@ -197,7 +208,8 @@ extension RakomiOAuthFlow on RakomiAuth {
           errorMessage: 'callback_redirect_mismatch',
         ),
       );
-      setState(state);
+      await _discardBestEffort(persisted, oneTimeId);
+      failSignIn(state);
       return state;
     }
     final params = callback.queryParameters;
@@ -224,7 +236,29 @@ extension RakomiOAuthFlow on RakomiAuth {
           errorMessage: issError,
         ),
       );
-      setState(state);
+      await _discardBestEffort(persisted, oneTimeId);
+      failSignIn(state);
+      return state;
+    }
+
+    // The state is checked, and the stored state and PKCE verifier consumed,
+    // before anything else the answer says, an error included (RFC 6749
+    // §4.1.2.1 returns it on an error too): an answer to another request, or
+    // to none, is refused as a state mismatch. The in-flight `oneTimeId` this
+    // method was called with is the correlation key; it is a local variable,
+    // never read off the (attacker-influenced) callback URL.
+    final validation = await persisted.validateAndConsume(
+      oneTimeId: oneTimeId,
+      callbackState: params['state'],
+    );
+    if (!validation.ok) {
+      const state = AuthStateError(
+        SdkError(
+          code: SdkErrorCode.csrfMismatch,
+          reason: SdkErrorReason.oauthStateMismatch,
+        ),
+      );
+      failSignIn(state);
       return state;
     }
 
@@ -238,40 +272,19 @@ extension RakomiOAuthFlow on RakomiAuth {
           errorMessage: params['error_description'],
         ),
       );
-      setState(state);
+      failSignIn(state);
       return state;
     }
 
     final code = params['code'];
-    final returnedState = params['state'];
-    // The callback carries `code`/`state` per RFC 6749 §4.1.2 — never a
-    // `one_time_id` (that was this SDK's own, since-removed bespoke
-    // endpoint's invention). The in-flight `oneTimeId` this method was
-    // called with is the correlation key; it is a local variable, never
-    // read off the (attacker-influenced) callback URL.
-    if (code == null || returnedState == null) {
+    if (code == null) {
       const state = AuthStateError(
         SdkError(
           code: SdkErrorCode.oauthCallbackError,
           reason: SdkErrorReason.oauthMissingParams,
         ),
       );
-      setState(state);
-      return state;
-    }
-
-    final validation = await persisted.validateAndConsume(
-      oneTimeId: oneTimeId,
-      callbackState: returnedState,
-    );
-    if (!validation.ok) {
-      const state = AuthStateError(
-        SdkError(
-          code: SdkErrorCode.csrfMismatch,
-          reason: SdkErrorReason.oauthStateMismatch,
-        ),
-      );
-      setState(state);
+      failSignIn(state);
       return state;
     }
 
@@ -282,14 +295,20 @@ extension RakomiOAuthFlow on RakomiAuth {
       if (inner is! http.Client) {
         throw StateError('Adapter httpClient must be a package:http Client');
       }
-      final r = await RakomiHttpClient(inner, userAgent: rakomiFlutterUserAgent)
-          .postForm(Uri.parse('$apiBaseUrl/oauth/token'), <String, String>{
-            'grant_type': 'authorization_code',
-            'code': code,
-            'code_verifier': validation.verifier!,
-            'redirect_uri': redirectUri,
-            'client_id': clientId,
-          });
+      final exchange = await exchangeAuthorizationCode(<String, String>{
+        'grant_type': 'authorization_code',
+        'code': code,
+        'code_verifier': validation.verifier!,
+        'redirect_uri': redirectUri,
+        'client_id': clientId,
+      });
+      final exchangeError = exchange.error;
+      if (exchangeError != null) {
+        final state = AuthStateError(exchangeError);
+        failSignIn(state);
+        return state;
+      }
+      final r = exchange.response!;
       if (r.statusCode != 200) {
         String? oauthError;
         String? oauthErrorDescription;
@@ -308,11 +327,17 @@ extension RakomiOAuthFlow on RakomiAuth {
             errorMessage: oauthErrorDescription ?? 'http_${r.statusCode}',
           ),
         );
-        setState(state);
+        failSignIn(state);
         return state;
       }
       // The session is this client's: it refreshes at /oauth/token with it.
-      return completeSignIn(decodeJsonBody(r), oauthClientId: clientId);
+      return completeSignIn(
+        decodeJsonBody(r),
+        oauthClientId: clientId,
+        nonce: nonce,
+        maxAge: maxAge,
+        dpopProofSent: exchange.dpopProof,
+      );
     } catch (e) {
       final state = AuthStateError(
         SdkError(
@@ -321,61 +346,37 @@ extension RakomiOAuthFlow on RakomiAuth {
           errorMessage: '$e',
         ),
       );
-      setState(state);
+      failSignIn(state);
       return state;
     }
   }
 }
 
-/// Resolve the `authorization_endpoint` a browser navigation must target.
-/// Never throws; a resolution failure comes back as `error`, never a guess.
-Future<({String? endpoint, String? error})> _resolveAuthorizationEndpoint(
-  RakomiHttpClient http,
-  String apiBaseUrl,
+/// Spends the flow's stored state; a failing delete never replaces the error
+/// the sign-in is ending with (a leftover is swept on the next cold start).
+Future<void> _discardBestEffort(
+  PersistedOAuthState persisted,
+  String oneTimeId,
 ) async {
   try {
-    final r = await http.getJson(
-      Uri.parse('$apiBaseUrl/.well-known/openid-configuration'),
-    );
-    if (r.statusCode == 200) {
-      final doc = decodeJsonBody(r);
-      final endpoint = doc['authorization_endpoint'];
-      if (endpoint is String && endpoint.isNotEmpty) {
-        return (endpoint: endpoint, error: null);
-      }
-    }
+    await persisted.discard(oneTimeId: oneTimeId);
   } catch (_) {
-    // Live discovery unreachable/malformed — fall through to the
-    // deterministic fallback below.
+    // The caller reports the sign-in's own error.
   }
-  final fallback = _deriveAccountsAuthorizeFallback(apiBaseUrl);
-  if (fallback != null) return (endpoint: fallback, error: null);
-  return (
-    endpoint: null,
-    error: 'oauth_authorization_endpoint_unresolved: $apiBaseUrl',
-  );
-}
-
-/// Deterministic `api.` → `accounts.` host-naming fallback (frozen path
-/// `/authorize`), used ONLY when live discovery is unreachable. Never
-/// invents a mapping — a host whose leading label is not `api` has no
-/// documented convention to fall back to.
-String? _deriveAccountsAuthorizeFallback(String apiBaseUrl) {
-  final uri = Uri.tryParse(apiBaseUrl);
-  if (uri == null || uri.host.isEmpty) return null;
-  if (!RegExp(r'^api([.-]|$)').hasMatch(uri.host)) return null;
-  final accountsHost = uri.host.replaceFirst(RegExp('^api'), 'accounts');
-  final portSuffix = uri.hasPort ? ':${uri.port}' : '';
-  return 'https://$accountsHost$portSuffix/authorize';
 }
 
 /// Public facade for `RakomiAuth.signInWithProvider`. Resolves the redirect
 /// URI from the configured provider, validates the platform-conditional
 /// scheme guard, and delegates to [RakomiOAuthFlow.signInWithProviderImpl].
+///
+/// [authentication] adds `acr_values`, `prompt` and `max_age` to the
+/// authorization request, for example
+/// `AuthenticationRequest(acrValues: ['aal2'])` to ask for a second factor.
 Future<AuthState> performSocialSignIn(
   RakomiAuth auth,
   SocialProvider provider, {
   required String redirectUri,
+  AuthenticationRequest? authentication,
 }) async {
   final nativeError = nativeRedirectUriError(redirectUri, isWeb: kIsWeb);
   if (nativeError != null) {
@@ -392,7 +393,11 @@ Future<AuthState> performSocialSignIn(
       'Cannot be registered on an OAuth client: $shapeError',
     );
   }
-  return auth.signInWithProviderImpl(provider, redirectUri: redirectUri);
+  return auth.signInWithProviderImpl(
+    provider,
+    redirectUri: redirectUri,
+    authentication: authentication,
+  );
 }
 
 /// Platform-conditional redirect URI guard, applied before the server's

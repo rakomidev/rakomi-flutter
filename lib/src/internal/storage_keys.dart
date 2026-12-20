@@ -42,6 +42,13 @@ String oauthClientIdKey(String tenantId) =>
 /// refresh token.
 String idTokenKey(String tenantId) => '$kStorageNamespace.id_token.$tenantId';
 
+/// The RFC 7638 thumbprint (`jkt`) of the DPoP key a stored session is bound to
+/// (RFC 9449), written when the server confirmed the binding
+/// (`token_type: DPoP`). Present means the session is bound: it is refreshed
+/// only with a proof from that key. `rakomi.v1.dpop_jkt.<tenantId>`. Written
+/// and cleared together with the refresh token.
+String dpopJktKey(String tenantId) => '$kStorageNamespace.dpop_jkt.$tenantId';
+
 /// JWKS cache key. `rakomi.v1.jwks.<tenantId>[.h.<host>]`. Holds the
 /// JSON-encoded JWKS document; ETag tracked separately.
 ///

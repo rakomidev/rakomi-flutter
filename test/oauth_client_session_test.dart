@@ -58,6 +58,9 @@ class _StubSigner implements NativeDpopSigner {
   }
 
   @override
+  Future<void> destroyKey() async {}
+
+  @override
   Future<Uint8List> signEs256(Uint8List signingInput) async {
     final d = sha256.convert(signingInput).bytes;
     final out = Uint8List(64);
@@ -83,7 +86,7 @@ String _accessToken({String aud = _kAudience, String sub = 'usr_001'}) {
           'exp':
               now.add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000,
         },
-        header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+        header: <String, Object?>{'alg': 'RS256', 'typ': 'at+jwt', 'kid': 'k1'},
       )
       .sign(_privateKey, algorithm: djw.JWTAlgorithm.RS256);
 }
@@ -102,12 +105,13 @@ http.Response _tokens({String tokenType = 'Bearer'}) =>
       'expires_in': 3600,
     });
 
-Map<String, Object?> _signInBody() => <String, Object?>{
-  'access_token': _accessToken(),
-  'refresh_token': 'rt_signed_in',
-  'token_type': 'Bearer',
-  'expires_in': 3600,
-};
+Map<String, Object?> _signInBody({String tokenType = 'Bearer'}) =>
+    <String, Object?>{
+      'access_token': _accessToken(),
+      'refresh_token': 'rt_signed_in',
+      'token_type': tokenType,
+      'expires_in': 3600,
+    };
 
 /// The JSON object in segment [index] of a compact JWT.
 Map<String, Object?> _segment(String jwt, int index) {
@@ -153,7 +157,7 @@ String _idTokenWith(Map<String, Object?> claims) {
 int _epoch(Duration fromNow) =>
     DateTime.now().toUtc().add(fromNow).millisecondsSinceEpoch ~/ 1000;
 
-/// [tokenEndpoint] answers `/oauth/token`, [firstParty] `/v1/auth/refresh`;
+/// [tokenEndpoint] answers `/oauth/token` (and `/as/token`), [firstParty] `/v1/auth/refresh`;
 /// [revoke] answers `/oauth/revoke` (200 when it runs out), [discovery] the
 /// issuer's discovery document (`null` = the discovery host answers 503).
 _Harness _build({
@@ -191,6 +195,7 @@ _Harness _build({
           headers: <String, String>{'content-type': 'application/json'},
         );
       case '/oauth/token':
+      case '/as/token':
         return (tokenEndpoint ?? _tokens)();
       case '/v1/auth/refresh':
         return (firstParty ?? _tokens)();
@@ -224,6 +229,7 @@ _Harness _build({
 
 Map<String, Object?>? _discovery() => <String, Object?>{
   'issuer': _kApiBase,
+  'token_endpoint': '$_kApiBase/oauth/token',
   'revocation_endpoint': '$_kApiBase/oauth/revoke',
   'end_session_endpoint': _kEndSession,
 };
@@ -294,6 +300,57 @@ void main() {
       },
     );
 
+    test(
+      "a client session refreshes at the discovery document's token_endpoint",
+      () async {
+        final h = _build(
+          discovery: () => <String, Object?>{
+            ..._discovery()!,
+            'token_endpoint': '$_kApiBase/as/token',
+          },
+        );
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        await h.auth.refreshTokens();
+
+        expect(h.to('/oauth/token'), isEmpty);
+        expect(h.to('/as/token'), hasLength(1));
+        expect(await h.adapter.storageRead(_kRefreshKey), 'rt_rotated');
+        h.auth.dispose();
+      },
+    );
+
+    for (final (name, doc) in <(String, Map<String, Object?>? Function())>[
+      (
+        'of another issuer',
+        () => <String, Object?>{
+          ..._discovery()!,
+          'issuer': 'https://evil.rakomi.test',
+        },
+      ),
+      (
+        'without a token_endpoint',
+        () => <String, Object?>{
+          'issuer': _kApiBase,
+          'revocation_endpoint': '$_kApiBase/oauth/revoke',
+        },
+      ),
+      ('that does not answer', () => null),
+    ]) {
+      test('a discovery document $name: the client refresh sends nothing and '
+          'keeps the refresh token', () async {
+        final h = _build(discovery: doc);
+        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+
+        await h.auth.refreshTokens();
+
+        expect(h.to('/oauth/token'), isEmpty);
+        expect(h.to('/v1/auth/refresh'), isEmpty);
+        expect(await h.adapter.storageRead(_kRefreshKey), 'rt_signed_in');
+        h.auth.dispose();
+      });
+    }
+
     test('a first-party session refreshes at /v1/auth/refresh', () async {
       final h = _build();
       await h.auth.completeSignIn(_signInBody(), oauthClientId: null);
@@ -351,7 +408,11 @@ void main() {
           dpopSession: await _boundSession(),
           tokenEndpoint: () => _tokens(tokenType: 'DPoP'),
         );
-        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+        await h.auth.completeSignIn(
+          _signInBody(tokenType: 'DPoP'),
+          oauthClientId: _kClientId,
+          dpopProofSent: true,
+        );
 
         await h.auth.refreshTokens();
 
@@ -431,8 +492,12 @@ void main() {
       'a DPoP-bound first-party session presents DPoP and a proof to logout',
       () async {
         final h = _build(dpopSession: await _boundSession());
-        final body = _signInBody();
-        await h.auth.completeSignIn(body, oauthClientId: null);
+        final body = _signInBody(tokenType: 'DPoP');
+        await h.auth.completeSignIn(
+          body,
+          oauthClientId: null,
+          dpopProofSent: true,
+        );
 
         await h.auth.signOut();
         await _drain();
@@ -442,6 +507,18 @@ void main() {
         final proof = logout.headers['DPoP'] ?? logout.headers['dpop'];
         expect(proof, isNotNull);
         expect(_segment(proof!, 1)['htu'], '$_kApiBase/v1/auth/logout');
+        // The server refuses a bound access token whose proof has no
+        // `ath` (RFC 9449 §4.2).
+        expect(
+          _segment(proof, 1)['ath'],
+          base64Url
+              .encode(
+                sha256
+                    .convert(utf8.encode(body['access_token']! as String))
+                    .bytes,
+              )
+              .replaceAll('=', ''),
+        );
         h.auth.dispose();
       },
     );
@@ -475,7 +552,7 @@ void main() {
         final h = _build(
           discovery: () => <String, Object?>{
             'issuer': _kApiBase,
-            'revocation_endpoint': 'https://revoke.rakomi.test/oauth/revoke',
+            'revocation_endpoint': '$_kApiBase/as/revoke',
           },
         );
         await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
@@ -484,10 +561,10 @@ void main() {
 
         expect(result.serverSession, ServerSessionEnd.ended);
         expect(
-          h.requests.where((r) => r.url.host == 'revoke.rakomi.test'),
+          h.requests.where((r) => r.url.path == '/as/revoke'),
           hasLength(1),
         );
-        expect(h.to('/oauth/revoke').single.url.host, 'revoke.rakomi.test');
+        expect(h.to('/oauth/revoke'), isEmpty);
         h.auth.dispose();
       },
     );
@@ -1264,9 +1341,9 @@ void main() {
         expect(await h.adapter.storageRead(_kRefreshKey), isNull);
         expect(await h.adapter.storageRead(_kIdTokenKey), isNull);
         expect(
-          h.to('/oauth/revoke'),
-          hasLength(1),
-          reason: 'the issued refresh token is revoked',
+          h.to('/oauth/revoke').map((r) => r.bodyFields['token_type_hint']),
+          <String>['refresh_token', 'access_token'],
+          reason: 'the issued refresh and access tokens are revoked',
         );
         h.auth.dispose();
       });
@@ -1537,249 +1614,247 @@ void main() {
       },
     );
   });
-  group(
-    'a refresh or sign-in answer the SDK does not keep ends its tokens',
-    () {
-      /// A token answer whose access token fails verification (another
-      /// audience), with [refresh] as its refresh token (none when `null`).
-      http.Response unverifiable({String? refresh = 'rt_rotated'}) =>
-          _json(200, <String, Object?>{
-            'access_token': _accessToken(aud: 'someone_else'),
-            'refresh_token': ?refresh,
-            'token_type': 'Bearer',
-            'expires_in': 3600,
-          });
-
-      /// [_build] that records, for every server end, the refresh token still
-      /// stored when it was sent.
-      ({_Harness h, List<String?> storedAtEnd}) build({
-        FakeRakomiNativeAdapter? adapter,
-        http.Response Function()? tokenEndpoint,
-        http.Response Function()? firstParty,
-      }) {
-        final storedAtEnd = <String?>[];
-        late final _Harness h;
-        h = _build(
-          adapter: adapter,
-          tokenEndpoint: tokenEndpoint,
-          firstParty: firstParty,
-          onServerEnd: (_) async =>
-              storedAtEnd.add(await h.adapter.storageRead(_kRefreshKey)),
-        );
-        return (h: h, storedAtEnd: storedAtEnd);
-      }
-
-      List<String?> revoked(_Harness h) =>
-          h.to('/oauth/revoke').map((r) => r.bodyFields['token']).toList();
-
-      test('a client refresh whose access token fails verification clears the '
-          'session, then revokes the rotated refresh token', () async {
-        http.Response Function() answer = _tokens;
-        final b = build(tokenEndpoint: () => answer());
-        final h = b.h;
-        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
-        answer = unverifiable;
-
-        expect(await h.auth.refreshTokens(), isNull);
-        await _drain();
-
-        expect(h.auth.authState, isA<AuthStateUnauthenticated>());
-        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-        final call = h.to('/oauth/revoke').single;
-        expect(call.bodyFields, <String, String>{
-          'token': 'rt_rotated',
-          'token_type_hint': 'refresh_token',
-          'client_id': _kClientId,
-        });
-        expect(b.storedAtEnd, <String?>[null]);
-        h.auth.dispose();
-      });
-
-      test('a client refresh answer that fails verification without a rotated '
-          'token revokes the presented one, still live', () async {
-        http.Response Function() answer = _tokens;
-        final b = build(tokenEndpoint: () => answer());
-        final h = b.h;
-        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
-        answer = () => unverifiable(refresh: null);
-
-        await h.auth.refreshTokens();
-        await _drain();
-
-        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-        expect(revoked(h), <String?>['rt_signed_in']);
-        expect(b.storedAtEnd, <String?>[null]);
-        h.auth.dispose();
-      });
-
-      test('a first-party refresh whose access token fails verification clears '
-          'the session, then logs out with that access token', () async {
-        http.Response Function() answer = _tokens;
-        final b = build(firstParty: () => answer());
-        final h = b.h;
-        await h.auth.completeSignIn(_signInBody(), oauthClientId: null);
-        final bad = unverifiable();
-        answer = () => bad;
-        final badAccess = (jsonDecode(bad.body) as Map)['access_token'];
-
-        await h.auth.refreshTokens();
-        await _drain();
-
-        expect(h.auth.authState, isA<AuthStateUnauthenticated>());
-        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-        expect(h.to('/oauth/revoke'), isEmpty);
-        final logout = h.to('/v1/auth/logout').single;
-        expect(logout.headers['Authorization'], 'Bearer $badAccess');
-        expect(b.storedAtEnd, <String?>[null]);
-        h.auth.dispose();
-      });
-
-      test(
-        'an unreadable 2xx that still carries a rotated refresh token clears '
-        'the session, then revokes that token',
-        () async {
-          http.Response Function() answer = _tokens;
-          final b = build(tokenEndpoint: () => answer());
-          final h = b.h;
-          await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
-          answer = () => _json(200, <String, Object?>{
-            'refresh_token': 'rt_rotated',
-            'token_type': 'Bearer',
-          });
-
-          await h.auth.refreshTokens();
-          await _drain();
-
-          expect(h.auth.authState, isA<AuthStateUnauthenticated>());
-          expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-          expect(revoked(h), <String?>['rt_rotated']);
-          expect(b.storedAtEnd, <String?>[null]);
-          h.auth.dispose();
-        },
-      );
-
-      test(
-        'a DPoP-bound session: an unreadable 2xx that carries a rotated '
-        'refresh token clears the session, then revokes that token',
-        () async {
-          http.Response Function() answer = () => _tokens(tokenType: 'DPoP');
-          final storedAtEnd = <String?>[];
-          late final _Harness h;
-          h = _build(
-            dpopSession: await _boundSession(),
-            tokenEndpoint: () => answer(),
-            onServerEnd: (_) async =>
-                storedAtEnd.add(await h.adapter.storageRead(_kRefreshKey)),
-          );
-          await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
-          answer = () => _json(200, <String, Object?>{
-            'refresh_token': 'rt_rotated',
-            'token_type': 'DPoP',
-          });
-
-          await h.auth.refreshTokens();
-          await _drain();
-
-          expect(h.auth.authState, isA<AuthStateUnauthenticated>());
-          expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-          expect(revoked(h), <String?>['rt_rotated']);
-          expect(storedAtEnd, <String?>[null]);
-          h.auth.dispose();
-        },
-      );
-
-      test('an unreadable 2xx with no readable token never presents the '
-          'consumed token again, not even to revoke it', () async {
-        http.Response Function() answer = _tokens;
-        final b = build(tokenEndpoint: () => answer());
-        final h = b.h;
-        await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
-        answer = () => http.Response('not json', 200);
-
-        await h.auth.refreshTokens();
-        await _drain();
-
-        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-        expect(h.to('/oauth/revoke'), isEmpty);
-        h.auth.dispose();
-      });
-
-      test('a cold-start restore whose refresh fails verification clears the '
-          'stored session, then revokes the rotated refresh token', () async {
-        final adapter = FakeRakomiNativeAdapter();
-        final first = _build(adapter: adapter);
-        await first.auth.completeSignIn(
-          _signInBody(),
-          oauthClientId: _kClientId,
-        );
-        first.auth.dispose();
-
-        final b = build(adapter: adapter, tokenEndpoint: unverifiable);
-        final h = b.h;
-        await h.auth.hydrate();
-        await _drain();
-
-        expect(h.auth.authState, isA<AuthStateUnauthenticated>());
-        expect(await adapter.storageRead(_kRefreshKey), isNull);
-        expect(await adapter.storageRead(_kClientKey), isNull);
-        expect(
-          h.to('/oauth/token').single.bodyFields['refresh_token'],
-          'rt_signed_in',
-        );
-        expect(revoked(h), <String?>['rt_rotated']);
-        expect(b.storedAtEnd, <String?>[null]);
-        h.auth.dispose();
-      });
-
-      test('a client sign-in whose access token fails verification revokes '
-          'the issued refresh token', () async {
-        final h = _build();
-
-        final state = await h.auth.completeSignIn(<String, Object?>{
-          ..._signInBody(),
+  group('a refresh or sign-in answer the SDK does not keep ends its tokens', () {
+    /// A token answer whose access token fails verification (another
+    /// audience), with [refresh] as its refresh token (none when `null`).
+    http.Response unverifiable({String? refresh = 'rt_rotated'}) =>
+        _json(200, <String, Object?>{
           'access_token': _accessToken(aud: 'someone_else'),
-          'refresh_token': 'rt_refused',
-        }, oauthClientId: _kClientId);
-        await _drain();
-
-        expect(state, isA<AuthStateError>());
-        expect(await h.adapter.storageRead(_kRefreshKey), isNull);
-        expect(revoked(h), <String?>['rt_refused']);
-        h.auth.dispose();
-      });
-
-      test('a first-party sign-in whose access token fails verification logs '
-          'out with that access token', () async {
-        final h = _build();
-        final bad = _accessToken(aud: 'someone_else');
-
-        await h.auth.completeSignIn(<String, Object?>{
-          ..._signInBody(),
-          'access_token': bad,
-        }, oauthClientId: null);
-        await _drain();
-
-        expect(h.to('/oauth/revoke'), isEmpty);
-        expect(
-          h.to('/v1/auth/logout').single.headers['Authorization'],
-          'Bearer $bad',
-        );
-        h.auth.dispose();
-      });
-
-      test('a client sign-in answer without an access token revokes the '
-          'refresh token it carries', () async {
-        final h = _build();
-
-        await h.auth.completeSignIn(<String, Object?>{
-          'refresh_token': 'rt_half',
+          'refresh_token': ?refresh,
           'token_type': 'Bearer',
-        }, oauthClientId: _kClientId);
-        await _drain();
+          'expires_in': 3600,
+        });
 
-        expect(revoked(h), <String?>['rt_half']);
-        h.auth.dispose();
+    /// [_build] that records, for every server end, the refresh token still
+    /// stored when it was sent.
+    ({_Harness h, List<String?> storedAtEnd}) build({
+      FakeRakomiNativeAdapter? adapter,
+      http.Response Function()? tokenEndpoint,
+      http.Response Function()? firstParty,
+    }) {
+      final storedAtEnd = <String?>[];
+      late final _Harness h;
+      h = _build(
+        adapter: adapter,
+        tokenEndpoint: tokenEndpoint,
+        firstParty: firstParty,
+        onServerEnd: (_) async =>
+            storedAtEnd.add(await h.adapter.storageRead(_kRefreshKey)),
+      );
+      return (h: h, storedAtEnd: storedAtEnd);
+    }
+
+    List<String?> revoked(_Harness h) =>
+        h.to('/oauth/revoke').map((r) => r.bodyFields['token']).toList();
+
+    /// The hints of the revocations: the refresh token, then the access token.
+    List<String?> hints(_Harness h) => h
+        .to('/oauth/revoke')
+        .map((r) => r.bodyFields['token_type_hint'])
+        .toList();
+
+    test('a client refresh whose access token fails verification clears the '
+        'session, then revokes the rotated refresh token', () async {
+      http.Response Function() answer = _tokens;
+      final b = build(tokenEndpoint: () => answer());
+      final h = b.h;
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      answer = unverifiable;
+
+      expect(await h.auth.refreshTokens(), isNull);
+      await _drain();
+
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      final calls = h.to('/oauth/revoke');
+      expect(calls.first.bodyFields, <String, String>{
+        'token': 'rt_rotated',
+        'token_type_hint': 'refresh_token',
+        'client_id': _kClientId,
       });
-    },
-  );
+      expect(hints(h), <String?>['refresh_token', 'access_token']);
+      expect(b.storedAtEnd, <String?>[null, null]);
+      h.auth.dispose();
+    });
+
+    test('a client refresh answer that fails verification without a rotated '
+        'token revokes the presented one, still live', () async {
+      http.Response Function() answer = _tokens;
+      final b = build(tokenEndpoint: () => answer());
+      final h = b.h;
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      answer = () => unverifiable(refresh: null);
+
+      await h.auth.refreshTokens();
+      await _drain();
+
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(revoked(h).first, 'rt_signed_in');
+      expect(hints(h), <String?>['refresh_token', 'access_token']);
+      expect(b.storedAtEnd, <String?>[null, null]);
+      h.auth.dispose();
+    });
+
+    test('a first-party refresh whose access token fails verification clears '
+        'the session, then logs out with that access token', () async {
+      http.Response Function() answer = _tokens;
+      final b = build(firstParty: () => answer());
+      final h = b.h;
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: null);
+      final bad = unverifiable();
+      answer = () => bad;
+      final badAccess = (jsonDecode(bad.body) as Map)['access_token'];
+
+      await h.auth.refreshTokens();
+      await _drain();
+
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(h.to('/oauth/revoke'), isEmpty);
+      final logout = h.to('/v1/auth/logout').single;
+      expect(logout.headers['Authorization'], 'Bearer $badAccess');
+      expect(b.storedAtEnd, <String?>[null]);
+      h.auth.dispose();
+    });
+
+    test('an unreadable 2xx that still carries a rotated refresh token clears '
+        'the session, then revokes that token', () async {
+      http.Response Function() answer = _tokens;
+      final b = build(tokenEndpoint: () => answer());
+      final h = b.h;
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      answer = () => _json(200, <String, Object?>{
+        'refresh_token': 'rt_rotated',
+        'token_type': 'Bearer',
+      });
+
+      await h.auth.refreshTokens();
+      await _drain();
+
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(revoked(h), <String?>['rt_rotated']);
+      expect(b.storedAtEnd, <String?>[null]);
+      h.auth.dispose();
+    });
+
+    test('a DPoP-bound session: an unreadable 2xx that carries a rotated '
+        'refresh token clears the session, then revokes that token', () async {
+      http.Response Function() answer = () => _tokens(tokenType: 'DPoP');
+      final storedAtEnd = <String?>[];
+      late final _Harness h;
+      h = _build(
+        dpopSession: await _boundSession(),
+        tokenEndpoint: () => answer(),
+        onServerEnd: (_) async =>
+            storedAtEnd.add(await h.adapter.storageRead(_kRefreshKey)),
+      );
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      answer = () => _json(200, <String, Object?>{
+        'refresh_token': 'rt_rotated',
+        'token_type': 'DPoP',
+      });
+
+      await h.auth.refreshTokens();
+      await _drain();
+
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(revoked(h), <String?>['rt_rotated']);
+      expect(storedAtEnd, <String?>[null]);
+      h.auth.dispose();
+    });
+
+    test('an unreadable 2xx with no readable token never presents the '
+        'consumed token again, not even to revoke it', () async {
+      http.Response Function() answer = _tokens;
+      final b = build(tokenEndpoint: () => answer());
+      final h = b.h;
+      await h.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      answer = () => http.Response('not json', 200);
+
+      await h.auth.refreshTokens();
+      await _drain();
+
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(h.to('/oauth/revoke'), isEmpty);
+      h.auth.dispose();
+    });
+
+    test('a cold-start restore whose refresh fails verification clears the '
+        'stored session, then revokes the rotated refresh token', () async {
+      final adapter = FakeRakomiNativeAdapter();
+      final first = _build(adapter: adapter);
+      await first.auth.completeSignIn(_signInBody(), oauthClientId: _kClientId);
+      first.auth.dispose();
+
+      final b = build(adapter: adapter, tokenEndpoint: unverifiable);
+      final h = b.h;
+      await h.auth.hydrate();
+      await _drain();
+
+      expect(h.auth.authState, isA<AuthStateUnauthenticated>());
+      expect(await adapter.storageRead(_kRefreshKey), isNull);
+      expect(await adapter.storageRead(_kClientKey), isNull);
+      expect(
+        h.to('/oauth/token').single.bodyFields['refresh_token'],
+        'rt_signed_in',
+      );
+      expect(revoked(h).first, 'rt_rotated');
+      expect(hints(h), <String?>['refresh_token', 'access_token']);
+      expect(b.storedAtEnd, <String?>[null, null]);
+      h.auth.dispose();
+    });
+
+    test('a client sign-in whose access token fails verification revokes '
+        'the issued refresh and access tokens', () async {
+      final h = _build();
+
+      final state = await h.auth.completeSignIn(<String, Object?>{
+        ..._signInBody(),
+        'access_token': _accessToken(aud: 'someone_else'),
+        'refresh_token': 'rt_refused',
+      }, oauthClientId: _kClientId);
+      await _drain();
+
+      expect(state, isA<AuthStateError>());
+      expect(await h.adapter.storageRead(_kRefreshKey), isNull);
+      expect(revoked(h).first, 'rt_refused');
+      expect(hints(h), <String?>['refresh_token', 'access_token']);
+      h.auth.dispose();
+    });
+
+    test('a first-party sign-in whose access token fails verification logs '
+        'out with that access token', () async {
+      final h = _build();
+      final bad = _accessToken(aud: 'someone_else');
+
+      await h.auth.completeSignIn(<String, Object?>{
+        ..._signInBody(),
+        'access_token': bad,
+      }, oauthClientId: null);
+      await _drain();
+
+      expect(h.to('/oauth/revoke'), isEmpty);
+      expect(
+        h.to('/v1/auth/logout').single.headers['Authorization'],
+        'Bearer $bad',
+      );
+      h.auth.dispose();
+    });
+
+    test('a client sign-in answer without an access token revokes the '
+        'refresh token it carries', () async {
+      final h = _build();
+
+      await h.auth.completeSignIn(<String, Object?>{
+        'refresh_token': 'rt_half',
+        'token_type': 'Bearer',
+      }, oauthClientId: _kClientId);
+      await _drain();
+
+      expect(revoked(h), <String?>['rt_half']);
+      h.auth.dispose();
+    });
+  });
 }

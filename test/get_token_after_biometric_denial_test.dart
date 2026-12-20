@@ -57,7 +57,7 @@ String _signAccessToken({required Duration expiresIn}) {
       'iat': now.millisecondsSinceEpoch ~/ 1000,
       'exp': now.add(expiresIn).millisecondsSinceEpoch ~/ 1000,
     },
-    header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+    header: <String, Object?>{'alg': 'RS256', 'typ': 'at+jwt', 'kid': 'k1'},
   );
   return jwt.sign(_privateKey, algorithm: djw.JWTAlgorithm.RS256);
 }

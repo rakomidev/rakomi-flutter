@@ -40,7 +40,11 @@ void main() {
                 now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/
                 1000,
           },
-          header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+          header: <String, Object?>{
+            'alg': 'RS256',
+            'typ': 'at+jwt',
+            'kid': 'k1',
+          },
         )
         .sign(privateKey, algorithm: djw.JWTAlgorithm.RS256);
   }

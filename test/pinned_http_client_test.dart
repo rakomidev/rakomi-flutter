@@ -1,16 +1,15 @@
 // Regression tests for the cert-pinning HTTP client. Covers:
-//   - happy path (matching pin in normalised cache),
-//   - sad path (mismatched pin throws HandshakeException with cert_pin_mismatch),
-//   - empty pins (assert blocks construction — pins are required),
-//   - dev-loopback short-circuit (localhost / 127.0.0.1 / ::1),
-//   - HTTP-scheme short-circuit (no pin check on http://).
+//   - pin normalisation and pin-format parity,
+//   - the pin is checked on the TLS connection that carries the request, on
+//     every new connection, against local TLS servers (real handshakes),
+//   - a mismatch fails before the request reaches the server,
+//   - dev-loopback hosts and http:// URLs are not pin-checked.
 //
-// In-vivo TLS handshake assertion against a real public host is OUT OF SCOPE
-// for unit tests (network-dependent). Coverage here is structural:
-// short-circuit paths execute without an out-of-band SecureSocket connect,
-// while pin normalisation is exercised against multiple input formats.
+// The servers' certificates are generated per run with `openssl` (no key is
+// committed); the test fails, never skips, when `openssl` is missing.
 
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -72,59 +71,135 @@ void main() {
     });
   });
 
-  group('PinnedHttpClient — short-circuits', () {
-    test('http:// URL skips out-of-band handshake', () async {
-      final inner = _StubClient();
-      final c = PinnedHttpClient(
-        pins: [base64.encode(List<int>.filled(32, 0))],
-        inner: inner,
+  group('PinnedHttpClient — the pin is checked on the connection itself', () {
+    late _TlsServer serverA;
+    late _TlsServer serverB;
+    late HttpServer plain;
+    late SecurityContext clientContext;
+
+    setUpAll(() async {
+      final dir = await Directory.systemTemp.createTemp('rakomi-pin-test');
+      addTearDown(() => dir.delete(recursive: true));
+      final ca = await _testCa(dir);
+      final a = await _leaf(dir, ca, 'a');
+      final b = await _leaf(dir, ca, 'b');
+      serverA = await _TlsServer.start(a);
+      serverB = await _TlsServer.start(b);
+      plain = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      plain.listen(
+        (r) => r.response
+          ..statusCode = 200
+          ..close(),
       );
-      final req = http.Request('GET', Uri.parse('http://example.com/'));
-      final res = await c.send(req);
-      expect(res.statusCode, 200);
-      expect(inner.lastUrl?.scheme, 'http');
-      // No host should have been added to the verified-host cache (HTTP
-      // does not warrant a cert pin check by definition).
-      expect(c.debugVerifiedHosts, isEmpty);
-      c.close();
+      clientContext = SecurityContext(withTrustedRoots: false)
+        ..setTrustedCertificatesBytes(ca.certPem);
     });
 
-    test('localhost https:// URL skips pin check', () async {
-      final inner = _StubClient();
-      final c = PinnedHttpClient(
-        pins: [base64.encode(List<int>.filled(32, 0))],
-        inner: inner,
-      );
-      final req = http.Request('GET', Uri.parse('https://localhost:9999/'));
-      final res = await c.send(req);
-      expect(res.statusCode, 200);
-      expect(c.debugVerifiedHosts, isEmpty);
-      c.close();
+    tearDownAll(() async {
+      await serverA.close();
+      await serverB.close();
+      await plain.close(force: true);
     });
 
-    test('127.0.0.1 https:// URL skips pin check', () async {
-      final inner = _StubClient();
-      final c = PinnedHttpClient(
-        pins: [base64.encode(List<int>.filled(32, 0))],
-        inner: inner,
-      );
-      final req = http.Request('GET', Uri.parse('https://127.0.0.1:9999/'));
-      final res = await c.send(req);
-      expect(res.statusCode, 200);
-      expect(c.debugVerifiedHosts, isEmpty);
-      c.close();
+    setUp(() {
+      serverA.requests = 0;
+      serverB.requests = 0;
     });
 
-    test('::1 IPv6 loopback https:// URL skips pin check', () async {
-      final inner = _StubClient();
-      final c = PinnedHttpClient(
-        pins: [base64.encode(List<int>.filled(32, 0))],
-        inner: inner,
-      );
-      final req = http.Request('GET', Uri.parse('https://[::1]:9999/'));
+    /// Connects every TLS connection to the next server of `targets`.
+    SecureConnect via(List<_TlsServer> targets) {
+      var next = 0;
+      return (host, port) {
+        final target = targets[next++ % targets.length];
+        return SecureSocket.startConnect(
+          InternetAddress.loopbackIPv4.address,
+          target.port,
+          context: clientContext,
+        );
+      };
+    }
+
+    Future<int> get(PinnedHttpClient c, String url) async {
+      final req = http.Request('GET', Uri.parse(url))
+        ..persistentConnection = false;
       final res = await c.send(req);
-      expect(res.statusCode, 200);
-      c.close();
+      await res.stream.drain<void>();
+      return res.statusCode;
+    }
+
+    test(
+      'a matching pin lets the request through on the checked connection',
+      () async {
+        final c = PinnedHttpClient(
+          pins: [serverA.pin],
+          secureConnect: via([serverA]),
+        );
+        addTearDown(c.close);
+        expect(await get(c, 'https://api.example.test/v1/x'), 200);
+        expect(serverA.requests, 1);
+      },
+    );
+
+    test(
+      'a wrong pin fails with cert_pin_mismatch before the request reaches the server',
+      () async {
+        final c = PinnedHttpClient(
+          pins: [serverA.pin],
+          secureConnect: via([serverB]),
+        );
+        addTearDown(c.close);
+        await expectLater(
+          get(c, 'https://api.example.test/v1/x'),
+          throwsA(
+            isA<HandshakeException>().having(
+              (e) => e.message,
+              'message',
+              contains('cert_pin_mismatch'),
+            ),
+          ),
+        );
+        expect(serverB.requests, 0);
+      },
+    );
+
+    test(
+      'a second connection to the same host is checked again (no probe, no host cache)',
+      () async {
+        final c = PinnedHttpClient(
+          pins: [serverA.pin],
+          secureConnect: via([serverA, serverB]),
+        );
+        addTearDown(c.close);
+        expect(await get(c, 'https://api.example.test/v1/x'), 200);
+        await expectLater(
+          get(c, 'https://api.example.test/v1/x'),
+          throwsA(isA<HandshakeException>()),
+        );
+        expect(serverA.requests, 1);
+        expect(serverB.requests, 0);
+      },
+    );
+
+    for (final host in ['localhost', '127.0.0.1', '[::1]']) {
+      test('https://$host is not pin-checked (dev loopback)', () async {
+        final c = PinnedHttpClient(
+          pins: [serverA.pin],
+          secureConnect: via([serverB]),
+        );
+        addTearDown(c.close);
+        expect(await get(c, 'https://$host:9999/'), 200);
+        expect(serverB.requests, 1);
+      });
+    }
+
+    test('http:// is not pin-checked', () async {
+      final c = PinnedHttpClient(
+        pins: [serverA.pin],
+        secureConnect: via([serverB]),
+      );
+      addTearDown(c.close);
+      expect(await get(c, 'http://127.0.0.1:${plain.port}/'), 200);
+      expect(serverB.requests, 0);
     });
   });
 
@@ -140,12 +215,130 @@ void main() {
   });
 }
 
-class _StubClient extends http.BaseClient {
-  Uri? lastUrl;
+class _Cert {
+  _Cert(this.certPem, this.keyPem);
+  final List<int> certPem;
+  final List<int> keyPem;
 
-  @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    lastUrl = request.url;
-    return http.StreamedResponse(const Stream.empty(), 200);
+  /// base64(SHA-256(DER)), the documented pin format.
+  String get pin {
+    final body = utf8
+        .decode(certPem)
+        .split('\n')
+        .where((l) => l.isNotEmpty && !l.startsWith('-----'))
+        .join();
+    return base64.encode(sha256.convert(base64.decode(body)).bytes);
   }
+}
+
+Future<void> _openssl(List<String> args) async {
+  final r = await Process.run('openssl', args);
+  if (r.exitCode != 0) {
+    fail('openssl ${args.first} failed: ${r.stderr}');
+  }
+}
+
+/// A throwaway CA for this run; the servers' leaves chain to it.
+Future<_Cert> _testCa(Directory dir) async {
+  final key = '${dir.path}/ca.key';
+  final cert = '${dir.path}/ca.crt';
+  await _openssl([
+    'req',
+    '-x509',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-nodes',
+    '-keyout',
+    key,
+    '-out',
+    cert,
+    '-days',
+    '2',
+    '-subj',
+    '/CN=rakomi-pin-test-ca',
+    '-addext',
+    'basicConstraints=critical,CA:TRUE',
+    '-addext',
+    'keyUsage=critical,keyCertSign',
+  ]);
+  return _Cert(await File(cert).readAsBytes(), await File(key).readAsBytes());
+}
+
+/// A server leaf for 127.0.0.1 / localhost with its own key, signed by `ca`.
+Future<_Cert> _leaf(Directory dir, _Cert ca, String name) async {
+  final key = '${dir.path}/$name.key';
+  final csr = '${dir.path}/$name.csr';
+  final cert = '${dir.path}/$name.crt';
+  final ext = '${dir.path}/$name.ext';
+  await File(ext).writeAsString(
+    'basicConstraints=critical,CA:FALSE\n'
+    'keyUsage=critical,digitalSignature\n'
+    'extendedKeyUsage=serverAuth\n'
+    'subjectAltName=IP:127.0.0.1,DNS:localhost\n',
+  );
+  await _openssl([
+    'req',
+    '-new',
+    '-newkey',
+    'ec',
+    '-pkeyopt',
+    'ec_paramgen_curve:prime256v1',
+    '-nodes',
+    '-keyout',
+    key,
+    '-out',
+    csr,
+    '-subj',
+    '/CN=rakomi-pin-test-$name',
+  ]);
+  await _openssl([
+    'x509',
+    '-req',
+    '-in',
+    csr,
+    '-CA',
+    '${dir.path}/ca.crt',
+    '-CAkey',
+    '${dir.path}/ca.key',
+    '-CAcreateserial',
+    '-out',
+    cert,
+    '-days',
+    '2',
+    '-extfile',
+    ext,
+  ]);
+  return _Cert(await File(cert).readAsBytes(), await File(key).readAsBytes());
+}
+
+class _TlsServer {
+  _TlsServer._(this._server, this.pin);
+  final HttpServer _server;
+  final String pin;
+  int requests = 0;
+
+  int get port => _server.port;
+
+  static Future<_TlsServer> start(_Cert cert) async {
+    final ctx = SecurityContext()
+      ..useCertificateChainBytes(cert.certPem)
+      ..usePrivateKeyBytes(cert.keyPem);
+    final server = await HttpServer.bindSecure(
+      InternetAddress.loopbackIPv4,
+      0,
+      ctx,
+    );
+    final s = _TlsServer._(server, cert.pin);
+    server.listen((r) {
+      s.requests++;
+      r.response
+        ..statusCode = 200
+        ..close();
+    });
+    return s;
+  }
+
+  Future<void> close() => _server.close(force: true);
 }

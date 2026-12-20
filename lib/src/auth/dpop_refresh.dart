@@ -61,7 +61,12 @@ class DpopRefreshError {
     this.statusCode,
     this.oauthError,
     this.retryAfter,
+    this.requestNotSent = false,
   });
+
+  /// `true` for a network-class failure whose request never left (see
+  /// `isRequestNeverSent`): the refresh token was not presented.
+  final bool requestNotSent;
 
   final DpopRefreshErrorClass errorClass;
   final String message;
@@ -94,6 +99,7 @@ class TokenPostResult {
     this.oauthError,
     this.dpopNonce,
     this.networkFailure = false,
+    this.requestNotSent = false,
     this.retryAfter,
   });
 
@@ -120,6 +126,11 @@ class TokenPostResult {
 
   /// `true` when the request threw before a response (DNS/TLS/socket).
   final bool networkFailure;
+
+  /// `true` when [networkFailure] and the request provably never left
+  /// (offline before the send, connection refused, host not found): the
+  /// refresh token was not presented.
+  final bool requestNotSent;
 
   /// Raw `Retry-After` response header (RFC 9110 §10.2.3), when present.
   final String? retryAfter;
@@ -178,8 +189,12 @@ Future<DpopRefreshOutcome> refreshWithDpop({
   if (!bound || session == null) {
     final result = await post(refreshToken: refreshToken);
     if (result.networkFailure) {
-      return const DpopRefreshOutcome.failure(
-        DpopRefreshError(DpopRefreshErrorClass.network, 'network failure'),
+      return DpopRefreshOutcome.failure(
+        DpopRefreshError(
+          DpopRefreshErrorClass.network,
+          'network failure',
+          requestNotSent: result.requestNotSent,
+        ),
       );
     }
     if (result.isOk) {
@@ -231,8 +246,12 @@ Future<DpopRefreshOutcome> refreshWithDpop({
   }
 
   if (result.networkFailure) {
-    return const DpopRefreshOutcome.failure(
-      DpopRefreshError(DpopRefreshErrorClass.network, 'network failure'),
+    return DpopRefreshOutcome.failure(
+      DpopRefreshError(
+        DpopRefreshErrorClass.network,
+        'network failure',
+        requestNotSent: result.requestNotSent,
+      ),
     );
   }
   if (result.isOk) {
@@ -245,8 +264,12 @@ Future<DpopRefreshOutcome> refreshWithDpop({
 /// Map a non-OK [TokenPostResult] into the three-class taxonomy.
 DpopRefreshOutcome _mapFailure(TokenPostResult result) {
   if (result.networkFailure) {
-    return const DpopRefreshOutcome.failure(
-      DpopRefreshError(DpopRefreshErrorClass.network, 'network failure'),
+    return DpopRefreshOutcome.failure(
+      DpopRefreshError(
+        DpopRefreshErrorClass.network,
+        'network failure',
+        requestNotSent: result.requestNotSent,
+      ),
     );
   }
   // A 2xx the SDK could not use (an unreadable body, no `access_token`): the
