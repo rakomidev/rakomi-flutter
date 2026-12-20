@@ -26,14 +26,14 @@
 //      the server returned as `Bearer` is surfaced via [onDowngrade] /
 //      [isDowngraded]; it never silently proceeds as Bearer.
 //
-// COLD-START: the native key is session-scoped; a fresh
-// [DpopSession] after an app restart has NOT observed a `DPoP` issuance, so
-// [isBound] is `false` and refresh attaches NO proof. Against a server in `on`
-// mode the proof-less refresh of an already-bound server session is rejected with
-// the typed `invalid_dpop_proof` → the app re-logins to re-bind a fresh key. The
-// SDK NEVER emits a malformed proof and NEVER silently downgrades to Bearer.
-// Deterministic key persistence across a restart is a separate, planned
-// change; the behaviour above is the current, pinned one.
+// RESTART: the key outlives the process (the signer keeps it under a stable
+// alias), and the SDK stores the thumbprint (`jkt`) of a bound key with the
+// session. After a restart [restoreBound] marks the session bound again only
+// when the prover's key still has that thumbprint. When it does not (the key
+// is gone), the session is NOT bound and the caller ends it: the refresh token
+// is useless without the key, and a proof-less refresh is never sent for a
+// session known to be bound. [endSession] deletes the key at sign-out.
+// The SDK NEVER emits a malformed proof and NEVER silently downgrades to Bearer.
 
 import 'package:meta/meta.dart';
 
@@ -99,22 +99,77 @@ class DpopSession {
   /// layer only ever receives the returned string, never the prover (the
   /// layering). May throw if the native signer fails; callers map that to
   /// `dpop_prover_unavailable` and MUST NOT fall back to a proof-less call.
-  Future<String> resolveProof(
-    String htm,
-    String target, {
-    String? nonce,
-  }) async {
-    final absolute = _absoluteUrl.hasMatch(target)
-        ? target
-        : '$_baseUrl$target';
-    final htu = canonicalizeUrl(absolute);
+  ///
+  /// The proof carries no `ath`: it is for a request that presents no access
+  /// token (a sign-in, the token endpoint). A request that presents one uses
+  /// [resolveAccessTokenProof].
+  Future<String> resolveProof(String htm, String target, {String? nonce}) {
+    final htu = _htuOf(target);
     return _prover.createProof(
       DpopProofInput(htm: htm, htu: htu, nonce: nonce),
     );
   }
 
+  /// @internal — as [resolveProof] for a request that presents
+  /// [accessToken] (`Authorization: DPoP …`): the proof carries its `ath`
+  /// (RFC 9449 §4.2), without which the server refuses a bound access token.
+  /// A proof is built for one request; it is never reused for another.
+  Future<String> resolveAccessTokenProof(
+    String htm,
+    String target, {
+    required String accessToken,
+    String? nonce,
+  }) {
+    final htu = _htuOf(target);
+    return _prover.createProof(
+      DpopProofInput.forAccessToken(
+        htm: htm,
+        htu: htu,
+        accessToken: accessToken,
+        nonce: nonce,
+      ),
+    );
+  }
+
+  String _htuOf(String target) {
+    final absolute = _absoluteUrl.hasMatch(target)
+        ? target
+        : '$_baseUrl$target';
+    return canonicalizeUrl(absolute);
+  }
+
   /// @internal — RFC 7638 thumbprint of the session keypair.
   Future<String> jktHint() => _prover.jktHint();
+
+  /// @internal — restore the bound state of a session read back after an app
+  /// restart. [persistedJkt] is the thumbprint stored when the server confirmed
+  /// the binding. Returns `true` and marks the session bound when the prover's
+  /// key still has that thumbprint; `false` (the session stays unbound) when it
+  /// has another one or the prover cannot produce its key.
+  Future<bool> restoreBound(String persistedJkt) async {
+    final String current;
+    try {
+      current = await _prover.jktHint();
+    } catch (_) {
+      return false;
+    }
+    if (current != persistedJkt) return false;
+    _bound = true;
+    _downgraded = false;
+    _boundJkt = persistedJkt;
+    return true;
+  }
+
+  /// @internal — end the session's binding: delete the key and forget the
+  /// bound state. A later sign-in uses a new key. The bound state is forgotten
+  /// even when the key cannot be deleted; the error is then rethrown.
+  Future<void> endSession() async {
+    _bound = false;
+    _downgraded = false;
+    _downgradeNotified = false;
+    _boundJkt = null;
+    await _prover.destroyKey();
+  }
 
   /// @internal — update bound-truth from a token response. Called
   /// after EVERY token response while a session is attached.

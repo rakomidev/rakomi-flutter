@@ -12,6 +12,7 @@ import 'package:crypto/crypto.dart' show sha256;
 /// - [s256Challenge] — `BASE64URL(SHA-256(verifier_ascii))`, no padding.
 /// - [randomState] — 32 random bytes, base64url-encoded without padding,
 ///   for the OAuth `state` parameter.
+/// - [randomNonce] — the same, for the OpenID Connect `nonce` parameter.
 /// - [constantTimeEquals] — byte-array constant-time comparator. NEVER use
 ///   `==` for state/code/nonce comparison (timing-attack defense).
 
@@ -46,6 +47,11 @@ String s256Challenge(String verifier) {
 
 /// Generate a 32-byte CSPRNG-backed OAuth `state` value, base64url no padding.
 String randomState() => _b64UrlNoPad(_Csprng.bytes(32));
+
+/// Generate a 32-byte CSPRNG-backed OpenID Connect `nonce` (OIDC Core
+/// §3.1.2.1), base64url no padding (43 chars). The ID token of the sign-in
+/// must carry it back.
+String randomNonce() => _b64UrlNoPad(_Csprng.bytes(32));
 
 /// Generate a random one-time-id (16 bytes hex) for paired storage keys.
 String randomOneTimeId() {

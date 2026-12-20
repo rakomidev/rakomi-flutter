@@ -27,6 +27,187 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-20
+
+API version: /v1
+
+Version 0.7.0 was not published; 0.7.1 is the first 0.7 release.
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.6 → 0.7 upgrade steps.
+
+### Added
+
+- `RakomiAuth.organizations` (`RakomiOrganizations`): the signed-in user's organizations through `/v1/auth/me/organizations*`
+  with the session's access token (`DPoP` and a proof when the session is bound): `listMyOrganizations`,
+  `createOrganization`, `setActiveOrganization`, `listMyPendingInvitations`, `acceptInvitation`, `declineInvitation`,
+  `listMembers`, `listInvitations`, `inviteMember`, `updateMemberRole`, `removeMember` and `leaveOrganization`, plus
+  `validateOrgInvitation(token)`, the invitation lookup that needs no sign-in. A failed call throws
+  `OrganizationsException` (HTTP status, the API's error `code` from the RFC 9457 body, `organizations_http_<status>` as `message` — never the
+  server's free-text `detail` — and `retryAfter` from delta-seconds or any RFC 9110 HTTP-date form, a past date being
+  zero, a wait above one day one day and an unreadable value such as `-5` or `1.5` none; the refresh paths read
+  `Retry-After` the same way); an error answer that is not an API error (empty body, a proxy's HTML) gives code `http_error` with the
+  status; an empty, blank, `.` or `..` id or token, or an empty or whitespace-only access token, fails locally with `invalid_argument` / `not_authenticated`
+  before any request; the invitation lookup sends no credentials; `listMyOrganizations` takes only `activeOrgId`
+  (the route has no cursor or limit); nothing is retried.
+- `PlatformDpopSigner.keyBacking()` and `DpopKeyBacking`: where the DPoP key is kept, read from the key itself
+  (`strongBox`, `trustedEnvironment`, `secureHardware`, `software`, `secureEnclave`, `keychain`, `unknown`;
+  `null` while there is no key). On Android a key goes to the trusted environment when the device has no StrongBox
+  or StrongBox refuses it; before, an app could not tell which it got.
+- DPoP (RFC 9449) from sign-in on. `RakomiProvider(dpopProver:, onDpopDowngrade:)` turns it on; before, only a
+  `RakomiAuth` built by hand could. The proof (`POST`, the route's URL, no `ath`) goes with `/v1/auth/login`,
+  `/v1/auth/mfa/verify-login`, `/v1/auth/email-otp/verify`, `/v1/auth/magic-link/verify` and the authorization-code
+  exchange at `/oauth/token`, and the session is bound only when the response's `token_type` is `DPoP`. A `Bearer`
+  answer to a proof is reported as a downgrade (`onDpopDowngrade`, `DpopSession.isDowngraded`). A code exchange
+  answered `use_dpop_nonce` with a `DPoP-Nonce` header is retried once with a new proof that carries the nonce
+  (RFC 9449 §8). A proof that cannot be built fails the sign-in (`dpop_prover_unavailable`) and nothing is sent; a
+  401 with a `DPoP` challenge is `invalid_dpop_proof`, not a wrong credential. `completeSignIn` takes
+  `dpopProofSent:`.
+- The bound state survives a restart: the thumbprint of the key a session is bound to is stored with it. At restore
+  the session is bound again only when the prover's key has that thumbprint; when the key is gone (or DPoP is no longer
+  configured) the session ends with `SdkErrorReason.dpopKeyLost` (`dpop_key_lost`, `dpop_not_configured`), the stored
+  session is cleared and no proof-less refresh is sent.
+- Sign-out, and a refresh that ends the session, delete the key (`DpopProver.destroyKey`) and the stored binding;
+  a bound sign-out sends its logout with its proof first. The key is not deleted when a refresh fails transiently.
+- A built-in DPoP signer on Android and iOS: `NativeKeystoreDpopProver.platform(tenantId:)` (signer
+  `PlatformDpopSigner`). The P-256 key is created and used in the platform keystore, never in Dart: Android Keystore
+  (StrongBox when the device has one) and the iOS Secure Enclave (a Keychain key where there is no Secure Enclave, as
+  on the iOS Simulator). It is kept per tenant across app restarts until `destroyKey`, cannot be exported, stays on
+  the device (not in backups) and is readable after the first unlock; on iOS it outlives an uninstall of the app,
+  like every Keychain item. `rakomi_flutter` is now a Flutter plugin with
+  Android and iOS code (Swift Package Manager and CocoaPods). A signer of your own (`NativeDpopSigner`) still works.
+- `AuthenticationRequest` (`acrValues`, `prompt`, `maxAge`) and an `authentication:` argument on
+  `performSocialSignIn`: the authorization request carries `acr_values` (space-separated), `prompt` and
+  `max_age`, for example to ask for `aal2`. Unset or empty values are not sent; a negative `maxAge`, or one above
+  2^53 - 1 (`AuthenticationRequest.maxAgeLimit`), returns `invalidConfig` / `notConfigured` (`max_age_invalid`) and no
+  browser opens.
+- With `maxAge`, the code exchange requires the ID token: its `auth_time` must be within `maxAge` (5 minutes for
+  `0`, the window the server applies to it) plus one minute and not more than one minute in the future, otherwise
+  `signInFailed` (`id_token_missing`, `id_token_auth_time_missing`, `id_token_auth_time_too_old`,
+  `id_token_auth_time_future`) and the refresh and access tokens are revoked (RFC 7009, each with its
+  `token_type_hint`); the refusal is returned once the revocations have answered, or after 2 seconds at most (the revocation goes on), and a revocation that fails does not replace it. A
+  refusal that a sign-out or a newer sign-in overtook is returned and reported on `events` without replacing the newer
+  state. `RakomiAuth.completeSignIn` takes the same `maxAge:`
+  argument.
+- Every browser sign-in sends an OpenID Connect `nonce` (32 random bytes, base64url) and the code exchange
+  checks that the ID token carries it back (OpenID Connect Core §3.1.3.7 step 11, constant-time comparison). A
+  different or absent `nonce` returns `signInFailed` (`id_token_nonce_mismatch`) and the refresh and access tokens
+  are revoked.
+  `RakomiAuth.completeSignIn` takes the same `nonce:` argument.
+- `SdkErrorReason.notConfigured` (`not_configured`), the reason of `invalidConfig` for a missing client id
+  (`oauth_client_id_missing`) and an invalid `maxAge` (`max_age_invalid`), as in the Swift and Kotlin SDKs.
+
+### Changed
+
+- Breaking: the iOS plugin needs iOS 15.0 or later (was 13.0). Xcode 27 builds no target below iOS 15.0, so a
+  13.0 plugin stopped the app build.
+- Breaking: `DpopProver` and `NativeDpopSigner` have a new `destroyKey()`. A signer must keep its key across an app
+  restart under one stable alias until `destroyKey()`. The built-in `PlatformDpopSigner` does; a signer of your own
+  (a `MethodChannel` bridge to Keystore or Keychain) has to provide that persistence itself.
+- Breaking: `completeSignIn` follows the response's `token_type`: a session that was bound is no longer kept bound
+  by a `Bearer` sign-in response.
+- Tokens the SDK does not keep (a refresh whose session ended while it ran or whose answer fails verification, a
+  sign-in refused or ended while it ran) are each revoked: the refresh token, then the access token (RFC 7009).
+  Before, only the refresh token was revoked when one was issued.
+- Breaking: a browser sign-in whose token response carries no ID token is refused with `signInFailed`
+  (`id_token_missing`) and its refresh and access tokens revoked, with or without `maxAge`; an ID token without the `nonce` the
+  request sent is refused with `id_token_nonce_mismatch`.
+- Breaking: a browser sign-in that fails while a session is signed in (a step-up cancelled, refused, answered with an
+  error, or refused after the code exchange) leaves `authState` the signed-in session: the failure is returned by
+  `performSocialSignIn` and reported as `signInFailed` on `events`. Only a sign-in without a session sets
+  `AuthStateError` as the state. Before, the error state replaced the signed-in one.
+- Breaking: `performSocialSignIn` without a client id returns `invalidConfig` (`oauth_client_id_missing`) with reason
+  `notConfigured` instead of `unknown`.
+- Breaking: an `AuthenticationRequest` whose `prompt` combines `none` with another value (OpenID Connect Core
+  §3.1.2.1) returns `invalidConfig` / `notConfigured` (`prompt_invalid`) and no browser opens, instead of sending a
+  request the server refuses. Several `prompt` values are sent separated by one space.
+- Breaking: a browser sign-in refused for its ID token (`id_token_verify_failed`) returns the refusal once the revocations of
+  the issued refresh and access tokens have answered, or after 2 seconds at most (they go on), as for a refused
+  `auth_time`; before, the refusal did not wait for it. A refusal that a sign-out or a newer sign-in overtook is
+  returned and reported on `events` without replacing the newer state. The refusal's `signInFailed` event says how the
+  revocation went in its `metadata`: `issuedTokens` is `ended`, `notConfirmed` (with `issuedTokensError`) or `pending`
+  (still running when the refusal was returned).
+- A sign-in of an OAuth client refused after the server issued tokens without a refresh token revokes the access
+  token (RFC 7009, `token_type_hint=access_token`); before, nothing was revoked and the access token stayed valid.
+- Signing keys that cannot be fetched (no answer, a non-2xx one, a timeout) are a network failure, not a refusal: a
+  refresh keeps the session and stores the refresh token the answer rotated to, does not use the unverified access
+  token and fails with `networkError`; a sign-in fails with `networkError` (`signing_keys_unavailable`). Nothing is
+  revoked or logged out for it; before, a refresh signed out and ended the answer's tokens (the presented, still live
+  refresh token when the answer did not rotate it), and a sign-in ended the issued tokens. Any transport exception of the
+  key fetch counts (a `SocketException`, a TLS or pinning `HandshakeException`, a timeout), not only a
+  `ClientException`; a rotated refresh token that cannot be stored then fails with `storageError`
+  (`storage_write_failed`).
+
+### Fixed
+
+- A request to the issuer (discovery document, key set, token and revocation endpoints) or to the API no longer
+  waits forever on a hung server: each has a total timeout (connect, response and body) of 10 seconds, and a
+  refresh-token grant 6 seconds, so its one retry after a transport failure still lands inside the retry window.
+  A timeout is a transport failure like any other (`networkError`; a refresh keeps the session). `RakomiProvider(requestTimeout:)`
+  and `RakomiAuth(requestTimeout:)` set one value for all of them. At the time limit the request itself is aborted
+  (`package:http` `AbortableRequest`), not only abandoned, so a late answer, such as a refresh rotation, never
+  arrives after the call has failed. A `requestTimeout` above 6 seconds is capped to 6 seconds for a refresh-token
+  grant (a smaller value applies as given), so the retry always lands inside the retry window. The requests of
+  `RakomiAuth.organizations` have the same time limit (a timeout is `network_error`), and a request that fails
+  before it is sent is a transport error like any other.
+- Breaking: a discovery document whose `token_endpoint`, `revocation_endpoint`, `jwks_uri`, `device_authorization_endpoint`,
+  `backchannel_authentication_endpoint`, `introspection_endpoint` or `pushed_authorization_request_endpoint` is on
+  another origin than the document itself (scheme, host and port; for a platform issuer, the configured
+  `apiBaseUrl`) is refused as `discovery_untrusted`, so a client secret, a code or a token is never sent
+  to another host. An explicit `jwksUrl` stays allowed.
+- iOS: a DPoP key failure reports which failure it was (`noKey`, `keychain(<status>)`, `crypto(<reason>)`) in
+  the `keystore_error` message. Before, every one of them read `Failure`.
+- A browser sign-in that ends before the callback's `state` is checked (the browser is cancelled or fails, or the
+  callback arrives at another redirect URI or is refused for its `iss`) removes the stored `state` and PKCE verifier,
+  as React and React Native do. Before, they stayed in storage.
+- Rakomi access tokens verify. The signature check also required the header `typ` to be `JWT`, so every
+  real access token (`typ: at+jwt`) failed as a bad signature: sign-in and refresh failed verification and
+  `hasValidSession()` answered `false`. The SDK now checks `typ` itself (see Security).
+- A refresh whose answer was lost follows the one rule of every Rakomi SDK
+  (https://docs.rakomi.dev/sdk/refresh-lost-answer/). A request that provably never left (the device is offline per
+  `adapter.online`, connection refused, host not found, network unreachable) keeps the session and the refresh token
+  and is retried later; before, it was retried once and then ended the session. A request sent without a usable
+  answer is still retried once at once with the same token; if that is lost too the refresh fails with
+  `refresh_outcome_unknown`, the refresh token is dropped and the session stays authenticated until its access token
+  expires, then signs out (before, it signed out at once).
+- Sign-out of a DPoP-bound session sends a proof with `ath` (RFC 9449 §4.2), the base64url SHA-256 of the access
+  token it presents. Without it the server refused the logout of a bound access token, so the server session was not
+  ended. A custom `DpopProver` puts a non-null `ath` into the proof payload when `DpopProofInput.ath` is set.
+- Breaking: `DpopProofInput` has an `ath` field, which a custom `DpopProver` must put into the proof payload when it is
+  non-null. A request that presents an access token always carries `ath` (RFC 9449 §4.2): the `ath` constructor
+  parameter is gone and only `DpopProofInput.forAccessToken(htm:, htu:, accessToken:, nonce:)` sets it (derived from the
+  token), so such a proof cannot be built without it. `DpopSession.resolveProof` no longer takes `accessToken:`; a proof
+  for a request that presents a token comes from the new `resolveAccessTokenProof(htm, target, accessToken:)`.
+- A browser sign-in whose storage cannot delete the spent `state` and PKCE verifier reports the sign-in's own error
+  (a cancel, a redirect mismatch, an `iss` refusal); before, the storage exception replaced it.
+- Sign-out, and a refresh whose access token fails verification, end the DPoP key of the session they cleared; before
+  they read the session counter after the clear, so a sign-in that completed meanwhile could lose its key.
+
+### Security
+
+- Certificate pinning (`certificateFingerprints`) is checked on the TLS connection that carries the request, before
+  the request is written, and on every new connection. Before, the pin was checked once per host on a separate probe
+  connection and the requests went on other, unchecked connections, so an intermediary that answered the two
+  differently was not caught. The extra handshake per host is gone. Connections are direct; a proxy configured on a
+  `dart:io` `HttpClient` is not used by the pinned client.
+- **Breaking:** access-token verification accepts only a JWT whose `typ` header is `at+jwt` or
+  `application/at+jwt`, in any case (RFC 9068 §4). An ID token, a logout token or a JWT without `typ`
+  signed by the issuer's own key is refused, so `hasValidSession()` and sign-in no longer take it for
+  the session's access token. Every access token Rakomi issues carries `typ: at+jwt`; the ID-token check
+  of a sign-in still takes `typ: JWT`.
+- The browser sign-in checks the callback's `state`, and consumes the stored `state` and PKCE verifier, before it
+  reads an `error`: an error response with another `state`, or none, fails as `csrfMismatch`
+  (`oauthStateMismatch`), not as the error it carries.
+- An endpoint of the issuer's discovery document (`revocation_endpoint`, `end_session_endpoint`, `jwks_uri`) may
+  use plain `http` on any loopback host (`localhost`, `127.x.x.x`, `::1`), as in every Rakomi SDK; any other host
+  needs `https`.
+- **Breaking:** the browser sign-in reads `authorization_endpoint` and `token_endpoint`, and a client session's
+  refresh reads `token_endpoint`, from the issuer's discovery document, whose `issuer` must equal the configured
+  issuer; both endpoints need `https` like the others. They are no longer built from `apiBaseUrl`, and the
+  `api.` → `accounts.` host guess used when discovery did not answer is gone: a document that cannot be read or
+  trusted fails the sign-in before the browser opens (`discovery_unavailable`, `discovery_untrusted`,
+  `authorization_endpoint_missing`, `token_endpoint_missing`), and a client refresh then sends nothing and keeps
+  the refresh token.
+
 ## [0.6.1] - 2026-12-08
 
 API version: /v1

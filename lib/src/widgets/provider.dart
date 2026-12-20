@@ -6,7 +6,10 @@ import 'package:http/http.dart' as http;
 
 import '../auth/auth_controller.dart';
 import '../auth/auth_event.dart';
+import '../auth/dpop_prover.dart' show DpopProver;
+import '../auth/dpop_session.dart' show DpopDowngradeInfo, DpopSession;
 import '../auth/user.dart';
+import '../internal/http_client.dart' show kDefaultRequestTimeout;
 import '../internal/issuer_jwks.dart' show discoveryOriginFor;
 import '../internal/jwks_cache.dart';
 import '../internal/jwt_verify.dart'
@@ -48,6 +51,7 @@ class RakomiProvider extends StatefulWidget {
     this.preferEphemeralBrowserSession = true,
     this.postLogoutRedirectUri,
     this.endSessionTimeout = const Duration(seconds: 30),
+    this.requestTimeout,
     this.adapter,
     this.jwksUrl,
     this.refreshLeadtime = kDefaultRefreshLeadtime,
@@ -57,6 +61,8 @@ class RakomiProvider extends StatefulWidget {
     this.certificateFingerprints,
     this.magicLinkLandingUrl,
     this.confirmAccountSwitch,
+    this.dpopProver,
+    this.onDpopDowngrade,
   }) {
     assertValidIssuer(issuer);
     final base = apiBaseUrl ?? 'https://api.rakomi.com';
@@ -139,6 +145,13 @@ class RakomiProvider extends StatefulWidget {
   /// return to the app before it reports the browser login as not ended
   /// (`timed_out`) and dismisses the browser. Default 30 seconds.
   final Duration endSessionTimeout;
+
+  /// Total time one request to the issuer (discovery, key set, token,
+  /// revocation) or to the API may take. A request past it fails like a
+  /// network error (a refresh keeps the session and is retried later).
+  /// `null`: 10 seconds, and 6 seconds for a refresh-token grant. A value set
+  /// here applies to every request as given.
+  final Duration? requestTimeout;
   final RakomiNativeAdapter? adapter;
 
   /// Override where signing keys are read from. Default: the `jwks_uri`
@@ -202,6 +215,23 @@ class RakomiProvider extends StatefulWidget {
   /// (`SdkErrorCode.magicLinkRefused`, `account_switch_declined`) and the
   /// session it created is ended.
   final Future<bool> Function(User to)? confirmAccountSwitch;
+
+  /// Turns DPoP (RFC 9449) on: every first-party sign-in request and the
+  /// authorization-code exchange carries a proof from this prover's key, and a
+  /// session the server binds to it is refreshed and signed out with proofs
+  /// from the same key. Leave unset for Bearer sessions only.
+  ///
+  /// The prover's key must survive an app restart under one stable alias until
+  /// `NativeDpopSigner.destroyKey` (which sign-out calls): the SDK stores the
+  /// bound key's thumbprint with the session and ends the session at restore
+  /// (`SdkErrorReason.dpopKeyLost`) when the key that comes back has another
+  /// one. When a proof cannot be built, the sign-in fails; it is never sent
+  /// without one. See `NativeKeystoreDpopProver`.
+  final DpopProver? dpopProver;
+
+  /// Called once when the server answers a DPoP proof with a `Bearer` session
+  /// (a downgrade): the session then runs unbound.
+  final void Function(DpopDowngradeInfo info)? onDpopDowngrade;
   final Widget child;
 
   static bool _validBaseUrl(String url) {
@@ -280,6 +310,7 @@ class _RakomiProviderState extends State<RakomiProvider> {
       discoveryOrigin: widget.jwksUrl == null
           ? discoveryOriginFor(issuer, base)
           : null,
+      requestTimeout: widget.requestTimeout ?? kDefaultRequestTimeout,
       storage: _AdapterStorageFacade(adapter),
       httpClient: adapter.httpClient as http.Client,
     );
@@ -294,12 +325,20 @@ class _RakomiProviderState extends State<RakomiProvider> {
       preferEphemeralBrowserSession: widget.preferEphemeralBrowserSession,
       postLogoutRedirectUri: widget.postLogoutRedirectUri ?? widget.redirectUri,
       endSessionTimeout: widget.endSessionTimeout,
+      requestTimeout: widget.requestTimeout,
       adapter: adapter,
       jwksCache: jwksCache,
       refreshLeadtime: widget.refreshLeadtime,
       freshAuthWindow: widget.freshAuthWindow,
       requireBiometricUnlock: widget.requireBiometricUnlock,
       biometricPromptReason: widget.biometricPromptReason,
+      dpopSession: widget.dpopProver == null
+          ? null
+          : DpopSession(
+              prover: widget.dpopProver!,
+              baseUrl: base,
+              onDowngrade: widget.onDpopDowngrade,
+            ),
     );
 
     _appResumedSub = adapter.appResumed.listen((_) {

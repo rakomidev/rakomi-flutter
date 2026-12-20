@@ -91,17 +91,27 @@ RefreshFailureKind classifyRefreshFailure(int status, String? oauthError) {
   return RefreshFailureKind.rejected;
 }
 
-final RegExp _deltaSeconds = RegExp(r'^\d{1,9}$');
+final RegExp _deltaSeconds = RegExp(r'^\d+$');
 
-/// Parse a `Retry-After` header (RFC 9110 §10.2.3): delta-seconds or an
-/// HTTP-date. An absent or unparseable value yields `null` — no delay is ever
-/// invented. A date in the past yields [Duration.zero].
+/// The longest wait a `Retry-After` header can ask for; a larger value is read
+/// as this.
+const Duration kMaxRetryAfterHeader = Duration(days: 1);
+
+/// Parse a `Retry-After` header (RFC 9110 §10.2.3): delta-seconds (digits
+/// only) or an HTTP-date in any of its three forms (IMF-fixdate, RFC 850,
+/// asctime — read as GMT). A date in the past yields [Duration.zero]; a wait
+/// above [kMaxRetryAfterHeader] is capped to it. An absent or unparseable value
+/// (`-5`, `1.5`, a zone other than GMT) yields `null` — no delay is ever
+/// invented.
 Duration? parseRetryAfter(String? header, DateTime now) {
   if (header == null) return null;
   final value = header.trim();
   if (value.isEmpty) return null;
   if (_deltaSeconds.hasMatch(value)) {
-    return Duration(seconds: int.parse(value));
+    // More than six digits is beyond the cap; `int.parse` would overflow.
+    if (value.length > 6) return kMaxRetryAfterHeader;
+    final wait = Duration(seconds: int.parse(value));
+    return wait > kMaxRetryAfterHeader ? kMaxRetryAfterHeader : wait;
   }
   final DateTime at;
   try {
@@ -110,7 +120,8 @@ Duration? parseRetryAfter(String? header, DateTime now) {
     return null;
   }
   final delta = at.difference(now.toUtc());
-  return delta.isNegative ? Duration.zero : delta;
+  if (delta.isNegative) return Duration.zero;
+  return delta > kMaxRetryAfterHeader ? kMaxRetryAfterHeader : delta;
 }
 
 /// The error code a refresh-endpoint error body names, normalized: the
@@ -132,3 +143,40 @@ String? refreshErrorCode(Object? body) {
 /// the server's value, capped at [maxRefreshRetryAfter].
 Duration refreshHoldFor(Duration retryAfter) =>
     retryAfter > maxRefreshRetryAfter ? maxRefreshRetryAfter : retryAfter;
+
+/// `true` when a transport failure proves the refresh request never left: the
+/// connection was refused, the host did not resolve, or the network was
+/// unreachable, all before the request was written. [offline] is the
+/// platform's connectivity flag read BEFORE the send (`adapter.online`).
+///
+/// THE ONE RULE for a refresh whose answer may have been lost (the same in every
+/// Rakomi client SDK, see the docs page "A refresh whose answer was lost"):
+///
+/// 1. The request never left: keep the session and the refresh token, mark the
+///    session stale, retry later with the SAME token. Not a sign-out.
+/// 2. Sent, answer lost (a timeout after send, a reset, an unreadable 5xx or
+///    gateway answer): send the SAME token once more, at once, inside the
+///    server's 10-second lost-response window. If that is lost too, the token
+///    is presumed consumed: it is never presented again, the current access
+///    token serves until it expires, then the session ends locally.
+/// 3. The server answered with a 503 (and `Retry-After`), 521–523, 429, 408 or
+///    any error other than `invalid_grant`: the token was not consumed; keep
+///    it and retry later with backoff. `invalid_grant` ends the session.
+/// 4. A 2xx whose body cannot be read: the server rotated the token; it is
+///    never presented again.
+///
+/// A timeout, a reset or any other failure is no proof that the request never
+/// left, whatever the connectivity flag says afterwards.
+bool isRequestNeverSent(Object error, {bool offline = false}) {
+  final text = error.toString().toLowerCase();
+  if (text.contains('timeoutexception') || text.contains('timed out')) {
+    return false;
+  }
+  if (offline) return true;
+  return text.contains('connection refused') ||
+      text.contains('failed host lookup') ||
+      text.contains('network is unreachable') ||
+      text.contains('no route to host') ||
+      text.contains('nodename nor servname') ||
+      text.contains('name or service not known');
+}

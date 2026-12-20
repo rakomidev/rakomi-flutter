@@ -84,6 +84,14 @@ enum SdkErrorReason {
   requestExpired,
   otherAccount,
   accountSwitchDeclined,
+  // Configuration: a required value is missing or invalid (with
+  // [SdkErrorCode.invalidConfig]), e.g. no client id or a negative `maxAge`.
+  notConfigured,
+  // DPoP: a session that was bound to a key (RFC 9449) is restored without that
+  // key (it was deleted, or DPoP is no longer configured), so its refresh token
+  // cannot be used. The session is ended; sign in again. With
+  // [SdkErrorCode.refreshFailed].
+  dpopKeyLost,
   // Generic
   network,
   unknown,
@@ -136,6 +144,10 @@ extension SdkErrorReasonWire on SdkErrorReason {
         return 'other_account';
       case SdkErrorReason.accountSwitchDeclined:
         return 'account_switch_declined';
+      case SdkErrorReason.notConfigured:
+        return 'not_configured';
+      case SdkErrorReason.dpopKeyLost:
+        return 'dpop_key_lost';
       case SdkErrorReason.network:
         return 'network';
       case SdkErrorReason.unknown:

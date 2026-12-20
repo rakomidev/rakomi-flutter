@@ -18,8 +18,8 @@ export 'src/auth/auth_state.dart'
         AuthStateLoading,
         AuthStateError;
 // DPoP (RFC 9449) sender-constrained refresh — prover contract + session handle
-//. The native-keystore prover is wired
-// by the consumer; the JS/Dart layer never holds the private key.
+// with the built-in platform keystore signer; the Dart layer never holds the
+// private key.
 export 'src/auth/dpop_prover.dart'
     show
         DpopProver,
@@ -45,6 +45,23 @@ export 'src/auth/errors.dart'
         SdkErrorReason,
         SdkErrorCodeWire,
         SdkErrorReasonWire;
+export 'src/auth/organizations.dart'
+    show
+        RakomiOrganizations,
+        OrganizationsException,
+        OrganizationPage,
+        OrganizationMembership,
+        MyOrganizations,
+        Organization,
+        ActiveOrganization,
+        PendingOrganizationInvitation,
+        AcceptedOrganizationInvitation,
+        OrganizationMember,
+        OrganizationInvitation,
+        SentOrganizationInvitation,
+        OrganizationInvitationLookup;
+export 'src/auth/platform_dpop_signer.dart'
+    show DpopKeyBacking, PlatformDpopSigner;
 export 'src/auth/sign_out_result.dart'
     show SignOutResult, ServerSessionEnd, BrowserSessionEnd;
 export 'src/auth/social_provider.dart' show SocialProvider, SocialProviderWire;
@@ -73,6 +90,8 @@ export 'src/native/adapter.dart'
         BiometricNotEnrolled,
         BiometricUnavailable;
 export 'src/native/default_adapter.dart' show DefaultRakomiNativeAdapter;
+// OAuth — the acr_values / prompt / max_age of a browser sign-in.
+export 'src/oauth/authentication_request.dart' show AuthenticationRequest;
 // MFA-TOTP step-up verification. `RakomiMfaFlow.verifyMfaImpl` is the public
 // entry point `RakomiAuth.verifyMfa()`'s stub error message points to; it
 // was never actually exported from this barrel before — the widgets

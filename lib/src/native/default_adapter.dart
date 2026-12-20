@@ -60,9 +60,10 @@ class DefaultRakomiNativeAdapter extends RakomiNativeAdapter
   /// SHA-256 fingerprints of pinned server certificates. Accepted formats:
   /// hex (with or without colons) or base64 — all normalised to canonical
   /// base64(SHA-256(cert.der)) before comparison. When non-empty, the SDK
-  /// performs an out-of-band TLS handshake to the target host before each
-  /// HTTPS request and aborts (`HandshakeException('cert_pin_mismatch')`)
-  /// unless the peer cert's hash matches one of the pins. Mobile-only
+  /// checks the peer certificate of the TLS connection that carries each
+  /// HTTPS request, before the request is written, and aborts
+  /// (`HandshakeException('cert_pin_mismatch')`) unless its hash matches one
+  /// of the pins. Mobile-only
   /// (Web platform short-circuits via the browser's TLS stack); HTTP and
   /// dev-loopback URLs (`localhost` / `127.0.0.1` / `::1`) skip the check.
   ///

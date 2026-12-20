@@ -93,6 +93,9 @@ class _PointyCastleEs256Signer implements NativeDpopSigner {
   }
 
   @override
+  Future<void> destroyKey() async {}
+
+  @override
   Future<Uint8List> signEs256(Uint8List signingInput) async {
     // RFC 6979 deterministic ECDSA over SHA-256 → raw R‖S (64 bytes), the JOSE
     // form. (The real device keystore returns the same P1363 shape.)
@@ -154,6 +157,9 @@ class _FailingSigner implements NativeDpopSigner {
       _base.publicCoordinates();
 
   @override
+  Future<void> destroyKey() async {}
+
+  @override
   Future<Uint8List> signEs256(Uint8List signingInput) async =>
       throw StateError('secure enclave unavailable');
 }
@@ -173,6 +179,9 @@ class _BadLengthSigner implements NativeDpopSigner {
   @override
   Future<({String x, String y})> publicCoordinates() =>
       _base.publicCoordinates();
+
+  @override
+  Future<void> destroyKey() async {}
 
   @override
   Future<Uint8List> signEs256(Uint8List signingInput) async => Uint8List(70); // DER-ish, not raw 64-byte R‖S
@@ -818,6 +827,41 @@ void main() {
       final s = outcome.error.toString();
       expect(s.contains('super-secret-refresh-token'), isFalse);
       expect(RegExp(r'eyJ[A-Za-z0-9_\-]+\.eyJ').hasMatch(s), isFalse);
+    });
+  });
+
+  group('ath of a request that presents an access token (RFC 9449 §4.2)', () {
+    // base64url(SHA-256('x.y.z')) without padding, computed outside the SDK
+    // (printf %s x.y.z | openssl dgst -sha256 -binary | openssl base64).
+    const xyzAth = '9zBPEr5nNSYFC_eE_LCurJ1qn2UWtKy_maN1iRZEsSM';
+
+    test('forAccessToken carries the ath; the plain input carries none', () {
+      final withToken = DpopProofInput.forAccessToken(
+        htm: 'GET',
+        htu: 'https://api.rakomi.test/v1/auth/me',
+        accessToken: 'x.y.z',
+      );
+      expect(withToken.ath, xyzAth);
+      const plain = DpopProofInput(htm: 'POST', htu: 'https://x.test/t');
+      expect(plain.ath, isNull);
+    });
+
+    test('a proof for an access-token request has the ath claim; one for the '
+        'token endpoint has none', () async {
+      final session = DpopSession(
+        prover: NativeKeystoreDpopProver(
+          signer: _PointyCastleEs256Signer.generate(),
+        ),
+        baseUrl: kBaseUrl,
+      );
+      final me = await session.resolveAccessTokenProof(
+        'GET',
+        '/v1/auth/me',
+        accessToken: 'x.y.z',
+      );
+      expect(_decodeProof(me).payload['ath'], xyzAth);
+      final token = await session.resolveProof('POST', '/oauth/token');
+      expect(_decodeProof(token).payload.containsKey('ath'), isFalse);
     });
   });
 }

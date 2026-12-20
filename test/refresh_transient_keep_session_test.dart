@@ -62,6 +62,9 @@ class _StubSigner implements NativeDpopSigner {
   }
 
   @override
+  Future<void> destroyKey() async {}
+
+  @override
   Future<Uint8List> signEs256(Uint8List signingInput) async {
     final d = sha256.convert(signingInput).bytes;
     final out = Uint8List(64);
@@ -87,7 +90,7 @@ String _signAccessToken() {
           'exp':
               now.add(const Duration(hours: 1)).millisecondsSinceEpoch ~/ 1000,
         },
-        header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+        header: <String, Object?>{'alg': 'RS256', 'typ': 'at+jwt', 'kid': 'k1'},
       )
       .sign(_privateKey, algorithm: djw.JWTAlgorithm.RS256);
 }
@@ -103,11 +106,20 @@ http.Response _json(
 );
 
 class _Harness {
-  _Harness(this.auth, this.adapter, this.refreshCalls, this.events);
+  _Harness(
+    this.auth,
+    this.adapter,
+    this.refreshCalls,
+    this.events,
+    this.endCalls,
+  );
   final RakomiAuth auth;
   final FakeRakomiNativeAdapter adapter;
   final List<http.Request> refreshCalls;
   final List<AuthEvent> events;
+
+  /// Logout and revocation requests: a session or token ended on the server.
+  final List<http.Request> endCalls;
 
   Future<String?> storedRefreshToken() => adapter.storageRead(_kRefreshKey);
 }
@@ -118,11 +130,19 @@ Future<_Harness> _build(
   List<http.Response Function()> responses, {
   DpopSession? dpopSession,
   http.Response Function()? login,
+  bool jwksDown = false,
+  Object Function()? jwksThrows,
 }) async {
   final calls = <http.Request>[];
+  final endCalls = <http.Request>[];
   final adapter = FakeRakomiNativeAdapter();
   adapter.mockClient = http_test.MockClient((http.Request r) async {
+    if (r.url.path == '/v1/auth/logout' || r.url.path == '/oauth/revoke') {
+      endCalls.add(r);
+    }
     if (r.url.path == '/.well-known/jwks.json') {
+      if (jwksDown) return _json(503);
+      if (jwksThrows != null) throw jwksThrows();
       return http.Response(
         _jwksBody,
         200,
@@ -155,7 +175,7 @@ Future<_Harness> _build(
   );
   final events = <AuthEvent>[];
   auth.events.listen(events.add);
-  return _Harness(auth, adapter, calls, events);
+  return _Harness(auth, adapter, calls, events, endCalls);
 }
 
 Future<DpopSession> _boundSession() async {
@@ -176,6 +196,121 @@ void main() {
   setUpAll(() {
     _privateKey = testRsaPrivateKey();
     _jwksBody = testJwksBody();
+  });
+
+  group('signing keys that cannot be fetched end nothing', () {
+    test('a refreshed access token whose keys cannot be fetched (JWKS 503): '
+        'the session is kept, the rotated refresh token stored, nothing '
+        'logged out', () async {
+      final h = await _build([
+        () => _json(200, <String, Object?>{
+          'access_token': _signAccessToken(),
+          'refresh_token': 'rt_rotated',
+          'token_type': 'Bearer',
+          'expires_in': 900,
+        }),
+      ], jwksDown: true);
+      await h.auth.refreshTokens();
+      // An end the SDK started without waiting has had time to go out.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.endCalls, isEmpty);
+      expect(await h.storedRefreshToken(), 'rt_rotated');
+      expect(h.auth.authState, isNot(isA<AuthStateUnauthenticated>()));
+      final err = _errorOf(h.auth.authState);
+      expect(err.code, SdkErrorCode.networkError);
+      h.auth.dispose();
+    });
+
+    for (final entry in <String, Object Function()>{
+      'SocketException': () => const SocketException('network down'),
+      'HandshakeException (a pinning refusal)': () =>
+          const HandshakeException('certificate pin mismatch'),
+    }.entries) {
+      test('a JWKS fetch failing with ${entry.key} keeps the session, stores '
+          'the rotated refresh token and ends nothing', () async {
+        final h = await _build([
+          () => _json(200, <String, Object?>{
+            'access_token': _signAccessToken(),
+            'refresh_token': 'rt_rotated',
+            'token_type': 'Bearer',
+            'expires_in': 900,
+          }),
+        ], jwksThrows: entry.value);
+        await h.auth.refreshTokens();
+        // An end the SDK started without waiting has had time to go out.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(h.endCalls, isEmpty);
+        expect(await h.storedRefreshToken(), 'rt_rotated');
+        expect(h.auth.authState, isNot(isA<AuthStateUnauthenticated>()));
+        expect(_errorOf(h.auth.authState).code, SdkErrorCode.networkError);
+        h.auth.dispose();
+      });
+    }
+
+    test('a rotated refresh token that cannot be stored while the keys are '
+        'unavailable is storage_write_failed, nothing ended', () async {
+      final h = await _build([
+        () => _json(200, <String, Object?>{
+          'access_token': _signAccessToken(),
+          'refresh_token': 'rt_rotated',
+          'token_type': 'Bearer',
+          'expires_in': 900,
+        }),
+      ], jwksDown: true);
+      h.adapter.beforeWrite = (key, value) async {
+        if (key == _kRefreshKey && value == 'rt_rotated') {
+          throw StateError('keychain write refused');
+        }
+      };
+      await h.auth.refreshTokens();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.endCalls, isEmpty);
+      final err = _errorOf(h.auth.authState);
+      expect(err.code, SdkErrorCode.storageError);
+      expect(err.errorMessage, 'storage_write_failed');
+      h.auth.dispose();
+    });
+
+    test('without rotation the presented refresh token stays stored and '
+        'nothing is logged out', () async {
+      final h = await _build([
+        () => _json(200, <String, Object?>{
+          'access_token': _signAccessToken(),
+          'token_type': 'Bearer',
+          'expires_in': 900,
+        }),
+      ], jwksDown: true);
+      await h.auth.refreshTokens();
+      // An end the SDK started without waiting has had time to go out.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.endCalls, isEmpty);
+      expect(await h.storedRefreshToken(), _kStoredRefresh);
+      expect(h.auth.authState, isNot(isA<AuthStateUnauthenticated>()));
+      h.auth.dispose();
+    });
+
+    test('a sign-in whose keys cannot be fetched fails as networkError '
+        'signing_keys_unavailable and ends nothing', () async {
+      final h = await _build(
+        [() => _json(503)],
+        jwksDown: true,
+        login: () => _json(200, <String, Object?>{
+          'access_token': _signAccessToken(),
+          'refresh_token': 'rt_issued',
+          'token_type': 'Bearer',
+          'expires_in': 900,
+        }),
+      );
+      await h.adapter.storageDelete(_kRefreshKey);
+      final state = await h.auth.signIn(email: 'a@example.com', password: 'pw');
+      // An end the SDK started without waiting has had time to go out.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(h.endCalls, isEmpty);
+      final err = _errorOf(state);
+      expect(err.code, SdkErrorCode.networkError);
+      expect(err.errorMessage, 'signing_keys_unavailable');
+      h.auth.dispose();
+    });
   });
 
   group('Bearer refresh', () {
@@ -559,6 +694,54 @@ void main() {
         h.auth.dispose();
       });
     }
+
+    // THE ONE RULE for a refresh whose answer may have been lost — the same
+    // cases as packages/sdk-core/test/fixtures/refresh-lost-answer-vectors.json.
+    http.Response refused() => throw const SocketException(
+      'Connection refused',
+      osError: OSError('Connection refused', 111),
+    );
+
+    test('lost-answer rule, connection_refused: one request, the session and '
+        'the refresh token are kept', () async {
+      final h = await _build([refused]);
+      await h.auth.refreshTokens().catchError((Object _) => null);
+      expect(h.refreshCalls, hasLength(1));
+      expect(await h.storedRefreshToken(), _kStoredRefresh);
+      expect(h.auth.authState, isNot(isA<AuthStateUnauthenticated>()));
+      expect(
+        h.events.map((e) => e.errorMessage),
+        isNot(contains('refresh_outcome_unknown')),
+      );
+      h.auth.dispose();
+    });
+
+    test('lost-answer rule, offline_flag_before_send: one request, the '
+        'session and the refresh token are kept', () async {
+      final h = await _build([dropped]);
+      h.adapter.connectivityInitial = false;
+      await h.auth.refreshTokens().catchError((Object _) => null);
+      expect(h.refreshCalls, hasLength(1));
+      expect(await h.storedRefreshToken(), _kStoredRefresh);
+      h.auth.dispose();
+    });
+
+    test('lost-answer rule, timeout_after_send_lost_twice: two requests with '
+        'the same token, the access token serves until it expires, the '
+        'refresh token is never presented again', () async {
+      final h = await _build([ok, dropped, dropped]);
+      await h.auth.refreshTokens();
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      await h.auth.refreshTokens().catchError((Object _) => null);
+      expect(h.refreshCalls, hasLength(3));
+      expect(await h.storedRefreshToken(), isNull);
+      // The session is kept until the access token expires.
+      expect(h.auth.authState, isA<AuthStateAuthenticated>());
+      expect(h.auth.session, isNotNull);
+      await h.auth.refreshTokens().catchError((Object _) => null);
+      expect(h.refreshCalls, hasLength(3), reason: 'never a later resend');
+      h.auth.dispose();
+    });
 
     test('a transport failure then invalid_grant signs out (re-login), never '
         'a loop', () async {

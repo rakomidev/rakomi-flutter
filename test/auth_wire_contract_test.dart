@@ -102,7 +102,7 @@ String _signAccessToken({
       'iat': iat.millisecondsSinceEpoch ~/ 1000,
       'exp': iat.add(lifetime).millisecondsSinceEpoch ~/ 1000,
     },
-    header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+    header: <String, Object?>{'alg': 'RS256', 'typ': 'at+jwt', 'kid': 'k1'},
   );
   return jwt.sign(privateKey, algorithm: djw.JWTAlgorithm.RS256);
 }

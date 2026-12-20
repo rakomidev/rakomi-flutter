@@ -2,6 +2,7 @@ import 'dart:async' show Future;
 import 'dart:convert' show jsonDecode;
 
 import 'package:http/http.dart' as http;
+import 'http_client.dart' show kDefaultRequestTimeout, sendAbortable;
 import 'issuer_jwks.dart' show resolveIssuerJwksUri;
 import 'jwt_verify.dart' show VerificationKey, verificationKeyFromJwk;
 import 'storage_keys.dart';
@@ -39,6 +40,7 @@ class JwksCache {
     this.jwksUrl,
     this.issuer,
     this.discoveryOrigin,
+    this.requestTimeout = kDefaultRequestTimeout,
     required this.storage,
     required this.httpClient,
   }) : assert(
@@ -50,6 +52,9 @@ class JwksCache {
   final Uri? jwksUrl;
   final String? issuer;
   final Uri? discoveryOrigin;
+
+  /// Total time per discovery or key-set request.
+  final Duration requestTimeout;
   final JwksStorage storage;
   final http.Client httpClient;
 
@@ -76,6 +81,7 @@ class JwksCache {
       issuer!,
       httpClient,
       discoveryOrigin: discoveryOrigin,
+      timeout: requestTimeout,
     );
   }
 
@@ -139,7 +145,13 @@ class JwksCache {
       'If-None-Match': ?etag,
     };
     final url = await _currentJwksUrl();
-    final response = await httpClient.get(url, headers: headers);
+    final response = await sendAbortable(
+      httpClient,
+      'GET',
+      url,
+      headers: headers,
+      timeout: requestTimeout,
+    );
 
     if (response.statusCode == 304) {
       // Cached body still valid — refresh fetched-at timestamp.

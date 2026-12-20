@@ -67,11 +67,22 @@ extension RakomiMfaFlow on RakomiAuth {
     }
     final client = RakomiHttpClient(inner, userAgent: rakomiFlutterUserAgent);
     try {
+      final dpop = await signInHeaders('$apiBaseUrl/v1/auth/mfa/verify-login');
+      if (dpop.error != null) {
+        final state = AuthStateError(dpop.error!);
+        setState(state);
+        return state;
+      }
       final r = await client.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/mfa/verify-login'),
         <String, Object?>{'mfa_challenge_token': challengeId, 'code': code},
-        headers: <String, String>{'X-API-Key': publishableKey},
+        headers: dpop.headers,
       );
+      if (dpopProofRejected(r)) {
+        const state = AuthStateError(RakomiAuth.dpopProofRejectedError);
+        setState(state);
+        return state;
+      }
       if (r.statusCode == 401) {
         const state = AuthStateError(
           SdkError(
@@ -115,6 +126,7 @@ extension RakomiMfaFlow on RakomiAuth {
         oauthClientId: null,
         expectedEmail: linkEmail,
         confirmAccountSwitch: confirmAccountSwitch,
+        dpopProofSent: dpop.dpopProof,
       );
       // The challenge is spent once it produced a session, kept or refused.
       if (linkEmail != null &&

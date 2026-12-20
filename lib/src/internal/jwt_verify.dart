@@ -17,6 +17,12 @@ import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart' as djw;
 /// - Keys come from the expected issuer's own `jwks_uri`, so a key of another
 ///   issuer is never in the set a token is checked against.
 ///
+/// **Token type** (RFC 9068 §4, RFC 8725 §3.11): with [JwtVerifier.requireAccessTokenTyp]
+/// (the default) the header `typ` must be `at+jwt` or `application/at+jwt`,
+/// compared case-insensitively; an ID token (`JWT`), logout token or a token
+/// without `typ` signed by the same issuer is rejected before any key lookup.
+/// Only the OIDC ID-token check turns it off.
+///
 /// **Claim validation** (per RFC 7519):
 ///
 /// - `aud` MUST accept BOTH scalar string AND array form (§4.1.3).
@@ -30,6 +36,18 @@ import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart' as djw;
 /// ±300_000 ms forces fail-closed (reject — online verification required).
 
 const int _maxClockSkewMs = 5 * 60 * 1000;
+
+/// The header `typ` of an access token (RFC 9068 §2.1).
+const String kAccessTokenJwtTyp = 'at+jwt';
+
+/// `at+jwt` or `application/at+jwt` in any case (RFC 9068 §4, RFC 7515
+/// §4.1.9); anything else, an absent `typ` included, is `false`.
+bool isAccessTokenTyp(Object? typ) {
+  if (typ is! String) return false;
+  final lower = typ.toLowerCase();
+  return lower == kAccessTokenJwtTyp ||
+      lower == 'application/$kAccessTokenJwtTyp';
+}
 
 /// Default expected `aud`. Rakomi user-flow access tokens always name the
 /// platform as the resource server, whichever issuer signed them, so `aud`
@@ -130,6 +148,9 @@ class JwtVerifyError extends JwtVerifyResult {
 
 enum JwtVerifyErrorReason {
   algRejected,
+
+  /// The header `typ` is not an access token's (RFC 9068 §4).
+  typRejected,
   malformed,
   kidMiss,
   signatureInvalid,
@@ -145,10 +166,15 @@ class JwtVerifier {
   const JwtVerifier({
     required this.expectedIssuer,
     required this.expectedAudience,
+    this.requireAccessTokenTyp = true,
   });
 
   final String expectedIssuer;
   final String expectedAudience;
+
+  /// Require the access-token `typ` (RFC 9068 §4). `false` only for an OIDC
+  /// ID token, which is typed `JWT`.
+  final bool requireAccessTokenTyp;
 
   JwtVerifyResult verify({
     required String token,
@@ -180,6 +206,10 @@ class JwtVerifier {
       return const JwtVerifyError(JwtVerifyErrorReason.algRejected);
     }
 
+    if (requireAccessTokenTyp && !isAccessTokenTyp(header['typ'])) {
+      return const JwtVerifyError(JwtVerifyErrorReason.typRejected);
+    }
+
     final kid = header['kid'];
     final verificationKey = kid is String ? jwks[kid] : null;
     if (verificationKey == null) {
@@ -197,6 +227,10 @@ class JwtVerifier {
       djw.JWT.verify(
         token,
         verificationKey.key,
+        // The header `typ` is checked above (RFC 9068 §4). djw's own check
+        // accepts only `JWT`, so it refused every Rakomi access token
+        // (`typ: at+jwt`) as a bad signature.
+        checkHeaderType: false,
         checkExpiresIn: false,
         checkNotBefore: false,
       );

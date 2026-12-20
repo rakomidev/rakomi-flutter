@@ -133,7 +133,11 @@ void main() {
                 now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/
                 1000,
           },
-          header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+          header: <String, Object?>{
+            'alg': 'RS256',
+            'typ': 'at+jwt',
+            'kid': 'k1',
+          },
         )
         .sign(testRsaPrivateKey(), algorithm: djw.JWTAlgorithm.RS256);
     _otherAccessToken = djw
@@ -148,7 +152,11 @@ void main() {
                 now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/
                 1000,
           },
-          header: <String, Object?>{'alg': 'RS256', 'typ': 'JWT', 'kid': 'k1'},
+          header: <String, Object?>{
+            'alg': 'RS256',
+            'typ': 'at+jwt',
+            'kid': 'k1',
+          },
         )
         .sign(testRsaPrivateKey(), algorithm: djw.JWTAlgorithm.RS256);
   });
@@ -612,7 +620,16 @@ void main() {
     });
 
     testWidgets('a cancelled browser shows no error', (tester) async {
-      final h = _Harness({});
+      final h = _Harness({
+        '/.well-known/oauth-authorization-server': (_) => http.Response(
+          jsonEncode(<String, Object?>{
+            'issuer': _issuer,
+            'authorization_endpoint': 'https://accounts.rakomi.test/authorize',
+            'token_endpoint': '$_issuer/oauth/token',
+          }),
+          200,
+        ),
+      });
       await _pumpApp(
         tester,
         h.app(

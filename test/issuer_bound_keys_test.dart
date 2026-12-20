@@ -17,7 +17,7 @@ import 'helpers/test_rsa_key.dart';
 void main() {
   const issuer = 'https://auth.example.test/t/tn_abc/test';
   const audience = 'https://api.rakomi.com';
-  const jwksUri = 'https://keys.example.test/t/tn_abc/test/jwks';
+  const jwksUri = 'https://auth.example.test/t/tn_abc/test/jwks';
 
   late djw.RSAPrivateKey rsaPrivate;
   late Map<String, Object?> rsaJwk;
@@ -82,7 +82,11 @@ void main() {
             'iat': now,
             'exp': now + 600,
           },
-          header: <String, Object?>{'alg': alg.name, 'typ': 'JWT', 'kid': kid},
+          header: <String, Object?>{
+            'alg': alg.name,
+            'typ': 'at+jwt',
+            'kid': kid,
+          },
         )
         .sign(key, algorithm: alg);
   }
@@ -109,12 +113,16 @@ void main() {
   });
 
   group('extractJwksUri', () {
+    final docUrl = Uri.parse(
+      'https://auth.example.test/.well-known/openid-configuration',
+    );
     test('accepts the exact issuer', () {
       expect(
-        extractJwksUri(<String, Object?>{
-          'issuer': issuer,
-          'jwks_uri': jwksUri,
-        }, issuer).toString(),
+        extractJwksUri(
+          <String, Object?>{'issuer': issuer, 'jwks_uri': jwksUri},
+          issuer,
+          documentUrl: docUrl,
+        ).toString(),
         jwksUri,
       );
     });
@@ -122,41 +130,100 @@ void main() {
     test('should-FAIL: refuses an issuer differing only by a trailing slash '
         '(RFC 8414 §3.3 identical)', () {
       expect(
-        () => extractJwksUri(<String, Object?>{
-          'issuer': '$issuer/',
-          'jwks_uri': jwksUri,
-        }, issuer),
+        () => extractJwksUri(
+          <String, Object?>{'issuer': '$issuer/', 'jwks_uri': jwksUri},
+          issuer,
+          documentUrl: docUrl,
+        ),
         throwsA(isA<IssuerMismatchException>()),
       );
       expect(
-        () => extractJwksUri(<String, Object?>{
-          'issuer': issuer,
-          'jwks_uri': jwksUri,
-        }, '$issuer/'),
+        () => extractJwksUri(
+          <String, Object?>{'issuer': issuer, 'jwks_uri': jwksUri},
+          '$issuer/',
+          documentUrl: docUrl,
+        ),
         throwsA(isA<IssuerMismatchException>()),
       );
     });
 
     test('refuses another issuer, a missing jwks_uri and plain http', () {
       expect(
-        () => extractJwksUri(<String, Object?>{
-          'issuer': 'https://auth.example.test',
-          'jwks_uri': jwksUri,
-        }, issuer),
+        () => extractJwksUri(
+          <String, Object?>{
+            'issuer': 'https://auth.example.test',
+            'jwks_uri': jwksUri,
+          },
+          issuer,
+          documentUrl: docUrl,
+        ),
         throwsA(isA<IssuerMismatchException>()),
       );
       expect(
-        () => extractJwksUri(<String, Object?>{'issuer': issuer}, issuer),
+        () => extractJwksUri(
+          <String, Object?>{'issuer': issuer},
+          issuer,
+          documentUrl: docUrl,
+        ),
         throwsFormatException,
       );
       expect(
-        () => extractJwksUri(<String, Object?>{
-          'issuer': issuer,
-          'jwks_uri': 'http://keys.example.test/j',
-        }, issuer),
+        () => extractJwksUri(
+          <String, Object?>{
+            'issuer': issuer,
+            'jwks_uri': 'http://auth.example.test/j',
+          },
+          issuer,
+          documentUrl: docUrl,
+        ),
         throwsFormatException,
       );
     });
+  });
+
+  group('resolveIssuerMetadata endpoints', () {
+    Future<Map<String, Object?>> resolve(String revocation) =>
+        resolveIssuerMetadata(
+          issuer,
+          MockClient(
+            (r) async => http.Response(
+              jsonEncode(<String, Object?>{
+                'issuer': issuer,
+                'end_session_endpoint': revocation,
+              }),
+              200,
+            ),
+          ),
+        );
+
+    test(
+      'a revocation endpoint is https, or http on a loopback host',
+      () async {
+        for (final ok in <String>[
+          'https://auth.example.test/oauth/revoke',
+          'http://localhost:3001/oauth/revoke',
+          'http://127.0.0.1/oauth/revoke',
+          'http://127.1.2.3:8080/oauth/revoke',
+          'http://[::1]:3001/oauth/revoke',
+        ]) {
+          expect((await resolve(ok))['end_session_endpoint'], ok, reason: ok);
+        }
+        for (final refused in <String>[
+          'http://auth.example.test/oauth/revoke',
+          'http://127.evil.test/oauth/revoke',
+          'http://128.0.0.1/oauth/revoke',
+          'http://127.0.0.256/oauth/revoke',
+          'ftp://auth.example.test/oauth/revoke',
+          '/oauth/revoke',
+        ]) {
+          await expectLater(
+            resolve(refused),
+            throwsFormatException,
+            reason: refused,
+          );
+        }
+      },
+    );
   });
 
   group('discoveryOriginFor', () {

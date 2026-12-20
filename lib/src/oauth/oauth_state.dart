@@ -44,7 +44,7 @@ class PersistedOAuthState {
   /// (single-use semantics).
   Future<({bool ok, String? verifier})> validateAndConsume({
     required String oneTimeId,
-    required String callbackState,
+    required String? callbackState,
   }) async {
     final stateKey = oauthStateKey(tenantId, oneTimeId);
     final verifierKey = pkceVerifierKey(tenantId, oneTimeId);
@@ -56,11 +56,20 @@ class PersistedOAuthState {
     await adapter.storageDelete(stateKey);
     await adapter.storageDelete(verifierKey);
 
-    if (persisted == null || verifier == null) {
+    if (persisted == null || verifier == null || callbackState == null) {
       return (ok: false, verifier: null);
     }
     final ok = constantTimeStringEquals(persisted, callbackState);
     return (ok: ok, verifier: ok ? verifier : null);
+  }
+
+  /// Spend the flow [oneTimeId] without a callback state to check: a flow
+  /// that ends before its callback is validated (a cancelled or failed
+  /// browser, a callback refused on its redirect URI or `iss`) leaves no
+  /// state or PKCE verifier behind. Deleting a spent flow again is a no-op.
+  Future<void> discard({required String oneTimeId}) async {
+    await adapter.storageDelete(oauthStateKey(tenantId, oneTimeId));
+    await adapter.storageDelete(pkceVerifierKey(tenantId, oneTimeId));
   }
 
   /// Cleanup all persisted oauth_state/pkce_verifier entries for this tenant.
