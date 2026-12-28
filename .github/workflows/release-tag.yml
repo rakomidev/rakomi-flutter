@@ -2,8 +2,8 @@ name: Release tag (after a verified release pull request)
 
 # Runs on every push to main and acts only on the merge commit of a release pull request: a `release/...`
 # branch of this repository, opened by an allow-listed release App, merged with a merge commit. It proves
-# that the merged source equals the source re-derived from the reviewed upstream revision, then creates the
-# annotated release tag that publish.yml publishes from.
+# that the merged source equals the source re-derived from the reviewed upstream revision and that the tests
+# of the reviewed head are green, then creates the annotated release tag that publish.yml publishes from.
 #
 # Trigger: `push` to main, not `pull_request: closed`. A pull_request run executes the pull request's own
 # copy of this file on refs/pull/<n>/merge, which the `release-tag` environment (main only) refuses; a push
@@ -191,8 +191,44 @@ jobs:
           trap cleanup EXIT
           PUBLIC_ROOT="${GITHUB_WORKSPACE}" SOURCE_ROOT="${WORK}/src" node .github/scripts/verify-source-equality.mjs
 
+  # The tag is the release, so it is created only after the tests of the exact commit it will name are green.
+  # A red, cancelled or skipped run of this job leaves the tag job skipped. No secret and no environment here.
+  test:
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.gate.outputs.head_sha }}
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: "3.41.7"
+          cache: false
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Test
+        run: flutter test
+
+      # The tag job also tags the second package of this repository; the run above does not include its tests.
+      - name: Resolve dependencies (rakomi)
+        working-directory: .github/packages/rakomi
+        run: flutter pub get
+
+      - name: Test (rakomi)
+        working-directory: .github/packages/rakomi
+        run: flutter test
+
   tag:
-    needs: [gate, verify]
+    needs: [gate, verify, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-tag
