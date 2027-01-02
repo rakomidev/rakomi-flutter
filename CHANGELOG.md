@@ -27,6 +27,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-02
+
+API version: /v1
+
+Update from any earlier version: in all of them, since 0.1.0, a sign-in or a refresh could fail at random.
+
+### Fixed
+
+- A sign-in or a refresh no longer fails at random with `access_token_verify_failed`. The API stamps a token with the second it
+  signs it (`nbf`), and the clock the SDK corrects with the `Date` header can read up to a second less, so a token just issued
+  could be taken for one that is not valid yet. `nbf` now has the 30 seconds of tolerance that `iat` has. `exp` is checked as before.
+
+### Added
+
+- The `signInFailed` event of a refused access token says why: `metadata['tokenRefusal']`, for example `expired` or
+  `issuerMismatch`. It never holds the token or a value from it.
+
 ## [0.8.0] - 2027-01-02
 
 API version: /v1

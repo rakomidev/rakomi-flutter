@@ -450,6 +450,38 @@ void main() {
       }
     });
 
+    // The issuer stamps `nbf` with the second it signs in, and the corrected clock may read up to a second less.
+    test('nbf up to 30 s ahead is accepted, as iat is; 31 s is refused', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(
+        1900000000024,
+        isUtc: true,
+      );
+      JwtVerifyResult at(int ahead) {
+        final nbf = 1900000000 + ahead;
+        final token = sign(<String, Object?>{
+          'iss': 'https://api.rakomi.test',
+          'aud': 'pk_test_demo',
+          'sub': 'u',
+          'iat': 1900000000,
+          'nbf': nbf,
+          'exp': 1900000900,
+        });
+        return verifier.verify(
+          token: token,
+          jwks: <String, VerificationKey>{'k1': publicKey},
+          now: now,
+        );
+      }
+
+      for (final ahead in [0, 1, 30]) {
+        expect(at(ahead), isA<JwtVerifyOk>(), reason: '$ahead s ahead');
+      }
+      expect(
+        (at(31) as JwtVerifyError).reason,
+        JwtVerifyErrorReason.notYetValid,
+      );
+    });
+
     test('nbf in the future rejected', () {
       final now = DateTime.now().toUtc();
       final future = now.add(const Duration(hours: 1));

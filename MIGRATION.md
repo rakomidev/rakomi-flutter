@@ -4,7 +4,7 @@ Every minor release on the `0.x` line that changes the public API has a section 
 
 ## 0.7 → 0.8
 
-Update the dependency to `rakomi_flutter: 0.8.0` (exact pin on the 0.x line).
+Update the dependency to `rakomi_flutter: 0.8.1` (exact pin on the 0.x line).
 
 ### A sign-in code works only in the app instance that asked for it
 

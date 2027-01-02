@@ -2751,11 +2751,16 @@ class RakomiAuth extends ChangeNotifier {
   /// [_verifyToken] that tells a refusal from signing keys that could not be
   /// fetched (no answer, a non-2xx one, a timeout): the latter refuses
   /// nothing, so no session is ended for it.
+  /// Why the last token was refused ([JwtVerifyErrorReason]), for the event of
+  /// the sign-in it belongs to. Never the token or a value from it.
+  String? _lastTokenRefusal;
+
   Future<_TokenVerdict> _verifyTokenVerdict(
     String token, {
     String? expectedAudience,
     bool requireAccessTokenTyp = true,
   }) async {
+    _lastTokenRefusal = null;
     try {
       var keys = await _signingKeys();
       final verifier = JwtVerifier(
@@ -2778,9 +2783,11 @@ class RakomiAuth extends ChangeNotifier {
           clockSkewMs: _clockSkewMs,
         );
       }
-      return result is JwtVerifyOk
-          ? _TokenVerdict.verified
-          : _TokenVerdict.refused;
+      if (result is JwtVerifyError) {
+        _lastTokenRefusal = result.reason.name;
+        return _TokenVerdict.refused;
+      }
+      return _TokenVerdict.verified;
     } on _KeysUnavailable {
       return _TokenVerdict.keysUnavailable;
     } catch (_) {
@@ -3209,6 +3216,7 @@ class RakomiAuth extends ChangeNotifier {
       return _failSignIn(_signingKeysUnavailable);
     }
     if (accessVerdict != _TokenVerdict.verified) {
+      final refusal = _lastTokenRefusal;
       // The tokens are never stored; left alone they would stay valid.
       unawaited(
         _endUnusedTokens(
@@ -3224,6 +3232,9 @@ class RakomiAuth extends ChangeNotifier {
           reason: SdkErrorReason.unknown,
           errorMessage: 'access_token_verify_failed',
         ),
+        metadata: refusal == null
+            ? null
+            : <String, Object?>{'tokenRefusal': refusal},
       );
     }
     if (expectedEmail != null) {
