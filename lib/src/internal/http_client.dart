@@ -1,6 +1,8 @@
 import 'dart:async' show Completer, Future, Timer, TimeoutException, Zone;
 import 'dart:convert' show jsonDecode, jsonEncode, utf8;
+import 'dart:typed_data' show Uint8List;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 /// Default total time one request to the issuer or the API may take (connect,
@@ -13,16 +15,55 @@ const Duration kDefaultRequestTimeout = Duration(seconds: 10);
 /// which the server keeps a lost rotation (10 s).
 const Duration kDefaultRefreshTimeout = Duration(seconds: 6);
 
+/// Knows whether the client can have sent it. A client that sends this request
+/// calls [finalize] and reads the body; `IOClient` calls it before it connects
+/// and reads only once the connection, TLS included, is ready. A client that
+/// sends a copy instead reads [bodyBytes], or never calls [finalize].
+class _ObservedRequest extends http.Request with http.Abortable {
+  _ObservedRequest(super.method, super.url, {this.abortTrigger});
+
+  @override
+  final Future<void>? abortTrigger;
+
+  bool _wasRead = false;
+
+  /// `true` when the client took this request itself and never read the body.
+  bool get notSent => finalized && !_wasRead;
+
+  @override
+  Uint8List get bodyBytes {
+    _wasRead = true;
+    return super.bodyBytes;
+  }
+
+  @override
+  http.ByteStream finalize() {
+    final readBefore = _wasRead;
+    final body = super.finalize();
+    _wasRead = readBefore;
+    Stream<List<int>> observed() async* {
+      _wasRead = true;
+      yield* body;
+    }
+
+    return http.ByteStream(observed());
+  }
+}
+
 /// One request that is really aborted on the time limit and on the caller's
 /// cancellation, not merely abandoned: a `Future.timeout()` leaves the
 /// request running, so a late answer (a refresh rotation) could still be
 /// received after the caller was told it failed. The request is an
-/// `AbortableRequest` whose `abortTrigger` completes when [timeout] elapses
+/// `http.Abortable` whose `abortTrigger` completes when [timeout] elapses
 /// or when [abortTrigger] (the caller's cancellation) completes; the call
 /// itself also ends at that moment.
 ///
 /// Throws [TimeoutException] on the time limit and
 /// `http.RequestAbortedException` on the caller's cancellation.
+///
+/// [onNotSent] is called before a transport error when the client took the
+/// request and never read its body, so no part of it was sent. It is not called
+/// for the two exceptions above.
 Future<http.Response> sendAbortable(
   http.Client client,
   String method,
@@ -32,6 +73,7 @@ Future<http.Response> sendAbortable(
   required Duration timeout,
   Future<void>? abortTrigger,
   bool followRedirects = true,
+  void Function()? onNotSent,
 }) async {
   final abort = Completer<void>();
   var timedOut = false;
@@ -48,11 +90,7 @@ Future<http.Response> sendAbortable(
     },
   );
 
-  final request = http.AbortableRequest(
-    method,
-    url,
-    abortTrigger: abort.future,
-  );
+  final request = _ObservedRequest(method, url, abortTrigger: abort.future);
   request.followRedirects = followRedirects;
   if (headers != null) request.headers.addAll(headers);
   if (body is String) {
@@ -93,6 +131,7 @@ Future<http.Response> sendAbortable(
           if (e is http.RequestAbortedException && abort.isCompleted) {
             endWithAbort();
           } else {
+            if (request.notSent) onNotSent?.call();
             ended.completeError(e, st);
           }
         },
@@ -108,7 +147,9 @@ Future<http.Response> sendAbortable(
 ///
 /// - W3C Trace Context propagation (opt-in via `Zone.current[#traceparent]`,
 ///   no default behavior change).
-/// - Automatic `User-Agent: rakomi_flutter/<version>`.
+/// - `User-Agent: rakomi_flutter/<version>` on iOS and Android. Not on the web:
+///   the browser names itself there, and a header the page sets needs the
+///   server's permission (CORS), which the API does not give for this one.
 /// - The tenant's publishable key, as `X-API-Key`.
 /// - JSON helpers + token redaction in error logs.
 class RakomiHttpClient {
@@ -133,7 +174,7 @@ class RakomiHttpClient {
 
   Map<String, String> _baseHeaders(Map<String, String>? extra) {
     final h = <String, String>{
-      'User-Agent': userAgent,
+      if (!kIsWeb) 'User-Agent': userAgent,
       'Accept': 'application/json',
     };
     final key = publishableKey;
@@ -165,6 +206,7 @@ class RakomiHttpClient {
     Map<String, String>? headers,
     Duration? timeout,
     Future<void>? abortTrigger,
+    void Function()? onNotSent,
   }) {
     return sendAbortable(
       inner,
@@ -174,6 +216,7 @@ class RakomiHttpClient {
       body: jsonEncodeBody(body),
       timeout: timeout ?? requestTimeout,
       abortTrigger: abortTrigger,
+      onNotSent: onNotSent,
     );
   }
 
@@ -183,6 +226,7 @@ class RakomiHttpClient {
     Map<String, String>? headers,
     Duration? timeout,
     Future<void>? abortTrigger,
+    void Function()? onNotSent,
   }) {
     return sendAbortable(
       inner,
@@ -195,6 +239,7 @@ class RakomiHttpClient {
       body: body,
       timeout: timeout ?? requestTimeout,
       abortTrigger: abortTrigger,
+      onNotSent: onNotSent,
     );
   }
 

@@ -45,5 +45,7 @@
   "errors.sign_in_failed": "La connexion a échoué. Réessayez ou choisissez une autre méthode.",
   "errors.magic_link_not_requested": "Ce lien de connexion n'a pas été demandé sur cet appareil, ou la demande a expiré. Demandez-en un nouveau.",
   "errors.magic_link_other_account": "Ce lien de connexion concerne une autre adresse e-mail. Demandez-en un nouveau.",
-  "errors.magic_link_account_switch": "Un autre compte est connecté sur cet appareil. Déconnectez-vous d’abord, puis rouvrez le lien."
+  "errors.magic_link_account_switch": "Un autre compte est connecté sur cet appareil. Déconnectez-vous d’abord, puis rouvrez le lien.",
+  "errors.bot_challenge_failed": "La vérification de sécurité n'a pas abouti. Veuillez réessayer.",
+  "errors.bot_challenge_unavailable": "La vérification de sécurité n'est pas disponible pour le moment. Veuillez réessayer dans un instant."
 }

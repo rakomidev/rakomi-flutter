@@ -384,6 +384,103 @@ void main() {
     );
   });
 
+  group('resource indicator (RFC 8707)', () {
+    test(
+      'is sent on the authorization request and repeated in the code exchange',
+      () async {
+        final exchanged = <Map<String, String>>[];
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          handlers: {
+            '/.well-known/openid-configuration': (r) =>
+                _discoveryOk('https://accounts.example.com/authorize'),
+            '/oauth/token': (r) {
+              exchanged.add(r.bodyFields);
+              return _tokenOk();
+            },
+          },
+        );
+        await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: _kRedirectUri,
+          authentication: const AuthenticationRequest(
+            resource: 'https://API.example.com/v1/',
+          ),
+        );
+        final url = built.adapter.capturedAuthorizeUrl!;
+        expect(url.queryParametersAll['resource'], [
+          'https://api.example.com/v1',
+        ]);
+        expect(exchanged, hasLength(1));
+        expect(exchanged.single['resource'], 'https://api.example.com/v1');
+      },
+    );
+
+    test('is not sent when unset', () async {
+      final exchanged = <Map<String, String>>[];
+      final built = _buildAuth(
+        apiBaseUrl: 'https://api.example.com',
+        clientId: 'oauth_client_test',
+        handlers: {
+          '/.well-known/openid-configuration': (r) =>
+              _discoveryOk('https://accounts.example.com/authorize'),
+          '/oauth/token': (r) {
+            exchanged.add(r.bodyFields);
+            return _tokenOk();
+          },
+        },
+      );
+      await performSocialSignIn(
+        built.auth,
+        SocialProvider.google,
+        redirectUri: _kRedirectUri,
+      );
+      expect(
+        built.adapter.capturedAuthorizeUrl!.queryParameters.containsKey(
+          'resource',
+        ),
+        isFalse,
+      );
+      expect(exchanged.single.containsKey('resource'), isFalse);
+    });
+
+    test(
+      'a resource that is not an https URI is invalidConfig, opens no browser, makes no network call',
+      () async {
+        for (final resource in <String>[
+          'http://api.example.com',
+          'https://api.example.com/#x',
+          'https://api.example.com/?a=1',
+          'api.example.com',
+        ]) {
+          final built = _buildAuth(
+            apiBaseUrl: 'https://api.example.com',
+            clientId: 'oauth_client_test',
+            handlers: {
+              '/.well-known/openid-configuration': (r) =>
+                  _discoveryOk('https://accounts.example.com/authorize'),
+              '/oauth/token': (r) => _tokenOk(),
+            },
+          );
+          final state = await performSocialSignIn(
+            built.auth,
+            SocialProvider.google,
+            redirectUri: _kRedirectUri,
+            authentication: AuthenticationRequest(resource: resource),
+          );
+          expect(state, isA<AuthStateError>(), reason: resource);
+          final error = (state as AuthStateError).error;
+          expect(error.code, SdkErrorCode.invalidConfig, reason: resource);
+          expect(error.errorMessage, 'resource_invalid', reason: resource);
+          expect(built.adapter.capturedAuthorizeUrl, isNull, reason: resource);
+          expect(built.requests, isEmpty, reason: resource);
+        }
+      },
+    );
+  });
+
   group('prompt none', () {
     test('cannot be combined with another value: invalidConfig, no browser, '
         'no network call', () async {
@@ -469,16 +566,14 @@ void main() {
       expect(refusal(state), 'id_token_missing');
     });
 
-    test('maxAge 0 is the 5-minute window the server applies, plus the '
-        'one-minute tolerance', () async {
+    test('maxAge 0 is read literally: only the one-minute tolerance, counted '
+        'from the start of the request', () async {
       expect(
-        await signIn(0, _signIdToken(clientId, authTimeAgo: 300 + 60 - 10)),
+        await signIn(0, _signIdToken(clientId, authTimeAgo: 30)),
         isA<AuthStateAuthenticated>(),
       );
       expect(
-        refusal(
-          await signIn(0, _signIdToken(clientId, authTimeAgo: 300 + 60 + 10)),
-        ),
+        refusal(await signIn(0, _signIdToken(clientId, authTimeAgo: 70))),
         'id_token_auth_time_too_old',
       );
       expect(
@@ -1332,6 +1427,35 @@ void main() {
       expect((state as AuthStateError).error.errorMessage, 'iss_duplicate');
       expect(exchanges(built.requests), isEmpty);
     });
+
+    for (final name in ['code', 'state']) {
+      test('two $name values are refused (RFC 6749 §3.1)', () async {
+        final built = _buildAuth(
+          apiBaseUrl: 'https://api.example.com',
+          clientId: 'oauth_client_test',
+          handlers: {
+            '/.well-known/openid-configuration': (r) => discovery(),
+            '/oauth/token': (r) => _tokenOk(),
+          },
+        );
+        built.adapter.onCallbackQuery = (state) => <String>[
+          'code=auth_code_xyz',
+          'state=$state',
+          'iss=${Uri.encodeQueryComponent(_kIssuer)}',
+          '$name=other',
+        ].join('&');
+        final state = await performSocialSignIn(
+          built.auth,
+          SocialProvider.google,
+          redirectUri: _kRedirectUri,
+        );
+        expect(
+          (state as AuthStateError).error.errorMessage,
+          '${name}_duplicate',
+        );
+        expect(exchanges(built.requests), isEmpty);
+      });
+    }
 
     test('a missing iss is refused when the issuer announces it', () async {
       final (state, requests) = await signIn(announcesIss: true);

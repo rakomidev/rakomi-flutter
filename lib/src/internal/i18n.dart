@@ -133,5 +133,9 @@ class RakomiI18n {
         'This sign-in link is for a different email address. Request a new one.',
     'errors.magic_link_account_switch':
         'Another account is signed in on this device. Sign out first, then open the link again.',
+    'errors.bot_challenge_failed':
+        'The security check did not go through. Please try again.',
+    'errors.bot_challenge_unavailable':
+        'The security check is not available right now. Try again in a moment.',
   };
 }

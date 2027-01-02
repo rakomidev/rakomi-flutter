@@ -23,6 +23,9 @@ import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart' as djw;
 /// without `typ` signed by the same issuer is rejected before any key lookup.
 /// Only the OIDC ID-token check turns it off.
 ///
+/// **Critical header** (RFC 7515 §4.1.11): a header with `crit` is rejected
+/// whatever its value; this SDK understands no critical extension.
+///
 /// **Claim validation** (per RFC 7519):
 ///
 /// - `aud` MUST accept BOTH scalar string AND array form (§4.1.3).
@@ -121,6 +124,9 @@ VerificationKey? verificationKeyFromJwk(Map<String, Object?> jwk) {
   } else if (jwk['kty'] != 'RSA') {
     return null;
   }
+  // RFC 7518 §6: a key member is base64url without padding.
+  final members = alg == 'ES256' ? const ['x', 'y'] : const ['n', 'e'];
+  if (!members.every((name) => _isBase64UrlNoPad(jwk[name]))) return null;
   try {
     return VerificationKey(
       alg: alg,
@@ -130,6 +136,16 @@ VerificationKey? verificationKeyFromJwk(Map<String, Object?> jwk) {
     return null;
   }
 }
+
+/// Base64url without padding (RFC 7515 §2), in the one form an encoder writes:
+/// no other character, and the unused bits of the last character are zero.
+final RegExp _base64UrlNoPad = RegExp(
+  r'^(?:[A-Za-z0-9_-]{4})*'
+  r'(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$',
+);
+
+bool _isBase64UrlNoPad(Object? value) =>
+    value is String && value.isNotEmpty && _base64UrlNoPad.hasMatch(value);
 
 sealed class JwtVerifyResult {
   const JwtVerifyResult();
@@ -151,6 +167,9 @@ enum JwtVerifyErrorReason {
 
   /// The header `typ` is not an access token's (RFC 9068 §4).
   typRejected,
+
+  /// The header carries `crit` (RFC 7515 §4.1.11).
+  critRejected,
   malformed,
   kidMiss,
   signatureInvalid,
@@ -204,6 +223,14 @@ class JwtVerifier {
     if (alg is! String || !kAllowedSigningAlgorithms.contains(alg)) {
       // SECURITY: alg-confusion mitigation — none/HS* and unknown algorithms never reach key lookup.
       return const JwtVerifyError(JwtVerifyErrorReason.algRejected);
+    }
+
+    if (header.containsKey('crit')) {
+      return const JwtVerifyError(JwtVerifyErrorReason.critRejected);
+    }
+
+    if (!_isBase64UrlNoPad(parts[2])) {
+      return const JwtVerifyError(JwtVerifyErrorReason.malformed);
     }
 
     if (requireAccessTokenTyp && !isAccessTokenTyp(header['typ'])) {
@@ -295,6 +322,7 @@ class JwtVerifier {
   }
 
   static Map<String, Object?> _decodeJsonSegment(String segment) {
+    if (!_isBase64UrlNoPad(segment)) throw const FormatException();
     final pad = (4 - segment.length % 4) % 4;
     final json = utf8.decode(base64Url.decode(segment + ('=' * pad)));
     return jsonDecode(json) as Map<String, Object?>;

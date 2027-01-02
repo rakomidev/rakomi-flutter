@@ -17,6 +17,8 @@ export 'src/auth/auth_state.dart'
         AuthStateUnauthenticated,
         AuthStateLoading,
         AuthStateError;
+export 'src/auth/bot_challenge.dart'
+    show BotChallengeAction, BotChallengeConfig, BotChallengeTokenProvider;
 // DPoP (RFC 9449) sender-constrained refresh — prover contract + session handle
 // with the built-in platform keystore signer; the Dart layer never holds the
 // private key.

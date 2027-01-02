@@ -7,39 +7,70 @@ import 'package:rakomi_flutter/src/internal/auth_time.dart';
 void main() {
   const now = 1800000000;
 
-  test('the tolerance is 60 s and the maxAge 0 window 5 minutes', () {
+  test('the tolerance is 60 s', () {
     expect(kAuthTimeClockToleranceSeconds, 60);
-    expect(kMaxAgeZeroWindowSeconds, 300);
   });
 
   test('maxAge + 60 s old is accepted, + 61 s is refused', () {
-    expect(authTimeMaxAgeFailure(now - 60 - 60, 60, now), isNull);
+    expect(authTimeMaxAgeFailure(now - 60 - 60, 60, now, now), isNull);
     expect(
-      authTimeMaxAgeFailure(now - 60 - 61, 60, now),
+      authTimeMaxAgeFailure(now - 60 - 61, 60, now, now),
       'id_token_auth_time_too_old',
     );
   });
 
   test('60 s in the future is accepted, 61 s is refused', () {
-    expect(authTimeMaxAgeFailure(now + 60, 60, now), isNull);
+    expect(authTimeMaxAgeFailure(now + 60, 60, now, now), isNull);
     expect(
-      authTimeMaxAgeFailure(now + 61, 60, now),
+      authTimeMaxAgeFailure(now + 61, 60, now, now),
       'id_token_auth_time_future',
     );
   });
 
-  test('maxAge 0: 300 + 60 s old is accepted, 300 + 61 s is refused', () {
-    expect(authTimeMaxAgeFailure(now - 300 - 60, 0, now), isNull);
-    expect(
-      authTimeMaxAgeFailure(now - 300 - 61, 0, now),
-      'id_token_auth_time_too_old',
-    );
-  });
+  test(
+    'maxAge 0: a sign-in of this request passes, an older one is refused',
+    () {
+      expect(authTimeMaxAgeFailure(now - 30, 0, now, now), isNull);
+      expect(authTimeMaxAgeFailure(now - 60, 0, now, now), isNull);
+      expect(
+        authTimeMaxAgeFailure(now - 61, 0, now, now),
+        'id_token_auth_time_too_old',
+      );
+      expect(
+        authTimeMaxAgeFailure(now - 120, 0, now, now),
+        'id_token_auth_time_too_old',
+      );
+    },
+  );
+
+  test(
+    'the age is counted from the start of the request, not the exchange',
+    () {
+      // Request started at `now`, exchanged 300 s later, maxAge 0.
+      const exchange = now + 300;
+      expect(authTimeMaxAgeFailure(now + 5, 0, now, exchange), isNull);
+      expect(authTimeMaxAgeFailure(now - 60, 0, now, exchange), isNull);
+      expect(
+        authTimeMaxAgeFailure(now - 61, 0, now, exchange),
+        'id_token_auth_time_too_old',
+      );
+      expect(
+        authTimeMaxAgeFailure(exchange + 61, 0, now, exchange),
+        'id_token_auth_time_future',
+      );
+      // Every maxAge, not only 0.
+      expect(authTimeMaxAgeFailure(now - 120, 60, now, exchange), isNull);
+      expect(
+        authTimeMaxAgeFailure(now - 121, 60, now, exchange),
+        'id_token_auth_time_too_old',
+      );
+    },
+  );
 
   test('a fractional auth_time is read as a JSON number', () {
-    expect(authTimeMaxAgeFailure(now - 120.0, 60, now), isNull);
+    expect(authTimeMaxAgeFailure(now - 120.0, 60, now, now), isNull);
     expect(
-      authTimeMaxAgeFailure(now - 120.5, 60, now),
+      authTimeMaxAgeFailure(now - 120.5, 60, now, now),
       'id_token_auth_time_too_old',
     );
   });
@@ -52,7 +83,7 @@ void main() {
       double.infinity,
     ]) {
       expect(
-        authTimeMaxAgeFailure(value, 60, now),
+        authTimeMaxAgeFailure(value, 60, now, now),
         'id_token_auth_time_missing',
       );
     }

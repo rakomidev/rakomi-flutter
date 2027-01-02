@@ -147,12 +147,7 @@ class DpopSession {
   /// key still has that thumbprint; `false` (the session stays unbound) when it
   /// has another one or the prover cannot produce its key.
   Future<bool> restoreBound(String persistedJkt) async {
-    final String current;
-    try {
-      current = await _prover.jktHint();
-    } catch (_) {
-      return false;
-    }
+    final current = await _prover.jktHint();
     if (current != persistedJkt) return false;
     _bound = true;
     _downgraded = false;

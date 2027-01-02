@@ -1,0 +1,358 @@
+{
+  "description": "Resource indicator (RFC 8707) vectors: the canonical form an SDK sends, and the values it refuses, shared by every Rakomi SDK.",
+  "$schema": "resource-indicator-vectors/v1",
+  "valid": [
+    {
+      "name": "already canonical",
+      "input": "https://api.example.com/v1",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "empty path is /",
+      "input": "https://api.example.com",
+      "canonical": "https://api.example.com/"
+    },
+    {
+      "name": "root path",
+      "input": "https://api.example.com/",
+      "canonical": "https://api.example.com/"
+    },
+    {
+      "name": "trailing slash dropped",
+      "input": "https://api.example.com/v1/",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "upper-case scheme and host",
+      "input": "HTTPS://API.Example.COM/v1",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "default port dropped",
+      "input": "https://api.example.com:443/v1",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "default port with leading zero dropped",
+      "input": "https://api.example.com:0443/v1",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "other port kept",
+      "input": "https://api.example.com:8443/v1",
+      "canonical": "https://api.example.com:8443/v1"
+    },
+    {
+      "name": "root dot dropped",
+      "input": "https://api.example.com./v1",
+      "canonical": "https://api.example.com/v1"
+    },
+    {
+      "name": "A-label host kept",
+      "input": "https://xn--bcher-kva.example/v1",
+      "canonical": "https://xn--bcher-kva.example/v1"
+    },
+    {
+      "name": "unreserved percent-encoding decoded",
+      "input": "https://api.example.com/%76%31/%7Euser/a%2Db",
+      "canonical": "https://api.example.com/v1/~user/a-b"
+    },
+    {
+      "name": "reserved percent-encoding kept, hex upper-cased",
+      "input": "https://api.example.com/a%2fb%3a",
+      "canonical": "https://api.example.com/a%2Fb%3A"
+    },
+    {
+      "name": "encoded percent stays distinct",
+      "input": "https://api.example.com/%2576",
+      "canonical": "https://api.example.com/%2576"
+    },
+    {
+      "name": "dot segments removed",
+      "input": "https://api.example.com/a/./b/../c",
+      "canonical": "https://api.example.com/a/c"
+    },
+    {
+      "name": "encoded dot segments removed",
+      "input": "https://api.example.com/a/%2e%2E/b",
+      "canonical": "https://api.example.com/b"
+    },
+    {
+      "name": "dot segments above the root",
+      "input": "https://api.example.com/../a",
+      "canonical": "https://api.example.com/a"
+    },
+    {
+      "name": "trailing dot segment",
+      "input": "https://api.example.com/a/b/.",
+      "canonical": "https://api.example.com/a/b"
+    },
+    {
+      "name": "sub-delims and colon and at in the path",
+      "input": "https://api.example.com/a:b@c;d=e,f+g!h$i&j'k(l)m*n",
+      "canonical": "https://api.example.com/a:b@c;d=e,f+g!h$i&j'k(l)m*n"
+    },
+    {
+      "name": "trailing double slash dropped",
+      "input": "https://api.example.com/a//",
+      "canonical": "https://api.example.com/a"
+    },
+    {
+      "name": "trailing triple slash dropped",
+      "input": "https://api.example.com/a///",
+      "canonical": "https://api.example.com/a"
+    },
+    {
+      "name": "root with extra slashes",
+      "input": "https://api.example.com//",
+      "canonical": "https://api.example.com/"
+    },
+    {
+      "name": "trailing slash after an empty segment and a dot segment",
+      "input": "https://api.example.com/a/.//",
+      "canonical": "https://api.example.com/a"
+    },
+    {
+      "name": "Cyrillic A-label kept",
+      "input": "https://xn--e1afmkfd.example/v1",
+      "canonical": "https://xn--e1afmkfd.example/v1"
+    },
+    {
+      "name": "empty path segments kept",
+      "input": "https://api.example.com/a//b",
+      "canonical": "https://api.example.com/a//b"
+    }
+  ],
+  "refused": [
+    {
+      "name": "A-label that is only the prefix",
+      "input": "https://xn--.example/v1"
+    },
+    {
+      "name": "A-label with one digit and no delimiter",
+      "input": "https://xn--a.example/v1"
+    },
+    {
+      "name": "A-label with an invalid Punycode digit run",
+      "input": "https://xn--zzzz.example/v1"
+    },
+    {
+      "name": "A-label of a single zero digit",
+      "input": "https://xn--0.example/v1"
+    },
+    {
+      "name": "A-label of delimiters only",
+      "input": "https://xn---.example/v1"
+    },
+    {
+      "name": "A-label of a symbol, not a letter",
+      "input": "https://xn--ls8h.example/v1",
+      "unsupported": true
+    },
+    {
+      "name": "http",
+      "input": "http://api.example.com/v1"
+    },
+    {
+      "name": "no scheme",
+      "input": "api.example.com/v1"
+    },
+    {
+      "name": "relative",
+      "input": "/v1"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "unsupported": true
+    },
+    {
+      "name": "query",
+      "input": "https://api.example.com/v1?a=1"
+    },
+    {
+      "name": "empty query",
+      "input": "https://api.example.com/v1?"
+    },
+    {
+      "name": "fragment",
+      "input": "https://api.example.com/v1#x"
+    },
+    {
+      "name": "empty fragment",
+      "input": "https://api.example.com/v1#"
+    },
+    {
+      "name": "userinfo",
+      "input": "https://user:pw@api.example.com/v1"
+    },
+    {
+      "name": "user without password",
+      "input": "https://user@api.example.com/v1"
+    },
+    {
+      "name": "space",
+      "input": "https://api.example.com/a b"
+    },
+    {
+      "name": "leading space",
+      "input": " https://api.example.com/v1"
+    },
+    {
+      "name": "trailing space",
+      "input": "https://api.example.com/v1 "
+    },
+    {
+      "name": "tab",
+      "input": "https://api.exa\tmple.com/v1"
+    },
+    {
+      "name": "line feed",
+      "input": "https://api.example.com/v\n1"
+    },
+    {
+      "name": "carriage return",
+      "input": "https://api.example.com/v1\r"
+    },
+    {
+      "name": "DEL",
+      "input": "https://api.example.com/v1"
+    },
+    {
+      "name": "non-ASCII path",
+      "input": "https://api.example.com/café"
+    },
+    {
+      "name": "non-ASCII host (IDN)",
+      "input": "https://bücher.example/v1"
+    },
+    {
+      "name": "no-break space",
+      "input": "https://api.example.com/ v1"
+    },
+    {
+      "name": "zero-width space",
+      "input": "https://api.example.com/v​1"
+    },
+    {
+      "name": "lone surrogate",
+      "input": "https://api.example.com/\ud800"
+    },
+    {
+      "name": "over 2048 bytes",
+      "input": {
+        "prefix": "https://api.example.com/",
+        "fill": "a",
+        "count": 2100
+      }
+    },
+    {
+      "name": "backslash",
+      "input": "https://api.example.com\\v1",
+      "unsupported": true
+    },
+    {
+      "name": "caret in path",
+      "input": "https://api.example.com/a^b",
+      "unsupported": true
+    },
+    {
+      "name": "brace in path",
+      "input": "https://api.example.com/a{b}",
+      "unsupported": true
+    },
+    {
+      "name": "angle bracket in path",
+      "input": "https://api.example.com/a<b>",
+      "unsupported": true
+    },
+    {
+      "name": "quote in path",
+      "input": "https://api.example.com/a\"b",
+      "unsupported": true
+    },
+    {
+      "name": "backtick in path",
+      "input": "https://api.example.com/a`b",
+      "unsupported": true
+    },
+    {
+      "name": "pipe in path",
+      "input": "https://api.example.com/a|b",
+      "unsupported": true
+    },
+    {
+      "name": "square brackets in path",
+      "input": "https://api.example.com/a[b]",
+      "unsupported": true
+    },
+    {
+      "name": "malformed percent-encoding",
+      "input": "https://api.example.com/a%zz",
+      "unsupported": true
+    },
+    {
+      "name": "truncated percent-encoding",
+      "input": "https://api.example.com/a%4",
+      "unsupported": true
+    },
+    {
+      "name": "bare percent",
+      "input": "https://api.example.com/a%",
+      "unsupported": true
+    },
+    {
+      "name": "IPv4 host",
+      "input": "https://127.0.0.1/v1",
+      "unsupported": true
+    },
+    {
+      "name": "IPv4 host in hex form",
+      "input": "https://0x7f.1/v1",
+      "unsupported": true
+    },
+    {
+      "name": "number host",
+      "input": "https://2130706433/v1",
+      "unsupported": true
+    },
+    {
+      "name": "IPv6 host",
+      "input": "https://[::1]/v1",
+      "unsupported": true
+    },
+    {
+      "name": "empty host",
+      "input": "https:///v1",
+      "unsupported": true
+    },
+    {
+      "name": "empty label",
+      "input": "https://api..example.com/v1",
+      "unsupported": true
+    },
+    {
+      "name": "underscore in host",
+      "input": "https://api_x.example.com/v1",
+      "unsupported": true
+    },
+    {
+      "name": "empty port",
+      "input": "https://api.example.com:/v1",
+      "unsupported": true
+    },
+    {
+      "name": "port above 65535",
+      "input": "https://api.example.com:65536/v1"
+    },
+    {
+      "name": "port zero",
+      "input": "https://api.example.com:0/v1",
+      "unsupported": true
+    },
+    {
+      "name": "non-digit port",
+      "input": "https://api.example.com:44a/v1"
+    }
+  ]
+}

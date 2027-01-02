@@ -4,6 +4,50 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rakomi_flutter/src/oauth/authentication_request.dart';
 
 void main() {
+  test('canonicalResource gives the form an access token carries in aud', () {
+    expect(
+      AuthenticationRequest.canonicalResource('HTTPS://API.Example.COM:443'),
+      'https://api.example.com/',
+    );
+    expect(
+      AuthenticationRequest.canonicalResource('https://api.example.com./v1/'),
+      'https://api.example.com/v1',
+    );
+    expect(
+      AuthenticationRequest.canonicalResource(
+        'https://api.example.com:8443/v1',
+      ),
+      'https://api.example.com:8443/v1',
+    );
+    for (final refused in <String>[
+      'http://api.example.com',
+      'https://api.example.com/v1#frag',
+      'https://api.example.com/v1?x=1',
+      'https://api.example.com/v1?',
+      'https://user:pw@api.example.com',
+      'api.example.com',
+      '',
+    ]) {
+      expect(
+        AuthenticationRequest.canonicalResource(refused),
+        isNull,
+        reason: refused,
+      );
+    }
+  });
+
+  test('resource is a parameter when valid and resource_invalid otherwise', () {
+    expect(
+      const AuthenticationRequest(
+        resource: 'https://API.example.com/v1/',
+      ).toParameters(),
+      {'resource': 'https://api.example.com/v1'},
+    );
+    const bad = AuthenticationRequest(resource: 'http://api.example.com');
+    expect(bad.invalidReason, 'resource_invalid');
+    expect(bad.toParameters(), isNull);
+  });
+
   test(
     'values are separated by exactly the characters JavaScript \\s matches',
     () {

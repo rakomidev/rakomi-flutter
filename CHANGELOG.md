@@ -27,6 +27,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
+API version: /v1
+
+Update to this version if your app signs users in with a code from an e-mail: the API checks a code only together with the
+challenge of its request, which earlier versions do not send, so `verifyEmailOtp` of 0.7.1 and before is refused.
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.7 → 0.8 upgrade steps.
+
+### Security
+
+- Breaking: a sign-in code works only in the app instance that asked for it. `signInWithEmailOtp` keeps the challenge of its
+  request in memory and `verifyEmailOtp` sends it with the code; for another address, or after a restart, `verifyEmailOtp`
+  refuses before any request (`invalidCredentials`, `otp_not_requested`). New: `hasPendingEmailOtp(email)`.
+
+### Added
+
+- `AuthenticationRequest` takes a `resource` (RFC 8707): the API the access token is for, an absolute `https` URI without a fragment, query or user information. The browser sign-in sends the canonical form (`AuthenticationRequest.canonicalResource`: lower-case host, default port and trailing slashes dropped, unreserved percent-encoding decoded, dot segments removed) on the authorization request and repeats it in the code exchange; the token carries that same form in `aud`, so set the provider's `audience` to it. Any other value fails the sign-in with `invalidConfig` (`resource_invalid`) before a browser opens. Internationalized host names (send the `xn--` form, valid Punycode), IP-address hosts, characters outside the URI path set and values over 2048 bytes are not supported yet. The values are shared with the JavaScript SDKs. Tenant-issuer discovery, RP-initiated logout and ID token validation were already in place.
+- `SdkErrorReason.storageUnavailable` (`storage_unavailable`), with `storageError`: the secure storage does not answer now, and
+  the session is kept. A `switch` over all reasons needs this case.
+- Bot challenge (Cloudflare Turnstile) for an environment that requires it on sign-in and sign-up with a publishable key.
+  `RakomiAuth.signIn` and `signUp` take a `turnstileToken`, and `RakomiAuth.botChallenge()` returns the site key when one is
+  required. On the web `RakomiSignInForm` renders the widget itself; on iOS and Android pass it a `turnstileTokenProvider`.
+  A refusal is `SdkErrorCode.botChallengeFailed` (`BOT_CHALLENGE_FAILED`) with the reason `challengeMissing`,
+  `challengeInvalid` or `challengeUnavailable`. Before, such an environment refused every password sign-in of this SDK.
+  A `switch` over all codes or reasons needs the new cases.
+
+### Changed
+
+- Breaking: `maxAge: 0` and `prompt=login` accept only a sign-in made after the app started the authorization request. The ID token's `auth_time` is checked against `maxAge` plus the 60 s clock tolerance, counted from the start time recorded with the pending request (not the code exchange), so a sign-in from the last 5 minutes no longer passes for `maxAge: 0`.
+
+### Fixed
+
+- On the web the SDK no longer sets the `User-Agent` header: the API does not allow it on a cross-origin request, so a browser
+  that sends it refuses the call.
+- A refresh token that was used, or whose session ended, and that the secure storage does not delete is overwritten with an
+  empty value, so it is not sent again, also after a restart. When that fails too, it is not sent again while the app runs.
+- A sign-in made while the session before was still being written or deleted keeps its refresh token. Before, a slow write or
+  delete for the earlier session could replace or delete it, and the next start found no session.
+- A storage that refuses to delete the DPoP binding of an earlier session no longer fails the sign-in or ends a session without
+  DPoP.
+- A sign-in whose tokens cannot be stored after the user signed out reports the signed-out state. Before, it reported
+  `storage_write_failed` over it.
+- A secure storage that does not answer for a moment no longer signs the user out. At the start the state is an error with
+  `storage_unavailable`, and the next `getToken()` reads again; a user who is signed in stays signed in.
+- A session bound with DPoP stays when the prover does not answer after a restart. Before, it ended with `dpop_key_lost`. A key
+  with another thumbprint still ends it.
+- A refresh whose new token cannot be stored ends the session on the device and on the server. Before, the used token stayed
+  in the storage, and its next use counted as reuse, for which the server revokes every session of the user. A used token
+  that the storage does not delete either is not sent again while the app runs.
+- A sign-out ends the session on the device also when the storage does not answer or refuses to delete. When the stored
+  session cannot be read, it reports `notConfirmed` with `storage_unavailable`. Before, it failed with the exception of the
+  storage. When it cannot be read whether the session came from the browser, the browser session is `notEnded` with
+  `storage_unavailable`.
+- A refresh whose answer was lost is settled also when the storage stops answering at that moment. Before, the used refresh
+  token stayed stored and the next refresh sent it again, which the server treats as reuse.
+- After a refresh with a lost answer the access token serves until it expires. Before, the next refresh ended the session at
+  once.
+- A failed refresh counts as never sent when the HTTP client took the request and never read its body, or when the device
+  was offline before it. Before, the text of the error decided. An HTTP client of your own that reads the request before
+  it connects, or sends a copy of it, gives no such proof: a failed connection then counts as a lost answer, and the
+  refresh is sent once more at once.
+- A signing key is used only when its `n`, `e`, `x` and `y` are base64url without padding (RFC 7518 §6), and a token whose
+  parts are not is refused as malformed (RFC 7515 §2). Before, a trailing `=` and unused bits were accepted.
+- The one immediate retry of a refresh is timed by the system clock and the monotonic clock together, and the larger
+  answer counts. Before, a system clock set back during the request could let the SDK retry after the
+  server's window had closed, which the server treats as reuse of the refresh token.
+- A token whose header has `crit` is refused (RFC 7515 §4.1.11): the SDK understands no critical extension. Before, the
+  header was ignored and such a token was accepted when signed by the issuer. Rakomi issues no such tokens.
+- A refresh whose connection failed because the server's certificate was refused keeps the session and the refresh token: the
+  request was never sent. Before, it counted as a lost answer, after which the token is not used again.
+- A sign-in callback that repeats `code` or `state` is refused (`code_duplicate`, `state_duplicate`; RFC 6749 §3.1) before the code
+  is exchanged; before, the first value was used.
+- Breaking: a refresh answered with `access_denied` or a bare `401` (no error code in the body) no longer ends the
+  session. `access_denied` is no token-endpoint error and a bare `401` is a proxy or gateway answer; neither says the
+  refresh token is dead. The session and the stored refresh token are kept and the error is surfaced. Ending the
+  session: `invalid_grant`, `invalid_token`, `unauthorized_client`, `invalid_client` (on a refresh, a revoked,
+  deactivated or deleted client) and the API's own session-ending codes (`invalid_refresh_token`, `refresh_expired`,
+  `session_expired`, `session_max_lifetime`, `session_inactive`, `token_reuse_detected`, `race_condition_detected`,
+  `user_blocked`, `pending_parental_consent`, `account_deletion_pending`).
+- A DPoP-bound refresh whose signer cannot produce a proof (`dpop_prover_unavailable`) no longer signs the user
+  out. The refresh token was not spent, so the session, the stored refresh token and the DPoP key are kept; the refresh fails
+  with `refreshFailed` (the code on `errorMessage`) and a `refreshFailed` event at `warning`, as in the React Native
+  and Swift SDKs. A later refresh can succeed once the keystore answers again.
+- Breaking: the DPoP `htu` of a proof keeps a trailing `/` and repeated `/` as written, as RFC 9449 §4.3
+  asks (RFC 3986 §6.2.2 and §6.2.3 normalisation only). `/a` and `/a/` are different targets, as are `//a`
+  and `/a`; an empty path is `/`. A proof for a URL that has one of these is now signed over that exact form,
+  and the server compares it exactly.
+
 ## [0.7.1] - 2026-12-20
 
 API version: /v1

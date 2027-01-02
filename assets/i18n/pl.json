@@ -45,5 +45,7 @@
   "errors.sign_in_failed": "Logowanie nie powiodło się. Spróbuj ponownie lub wybierz inną metodę.",
   "errors.magic_link_not_requested": "Ten link logowania nie został wysłany na prośbę z tego urządzenia albo prośba wygasła. Poproś o nowy.",
   "errors.magic_link_other_account": "Ten link logowania dotyczy innego adresu e-mail. Poproś o nowy.",
-  "errors.magic_link_account_switch": "Na tym urządzeniu jest zalogowane inne konto. Najpierw się wyloguj, a potem otwórz link ponownie."
+  "errors.magic_link_account_switch": "Na tym urządzeniu jest zalogowane inne konto. Najpierw się wyloguj, a potem otwórz link ponownie.",
+  "errors.bot_challenge_failed": "Weryfikacja bezpieczeństwa nie powiodła się. Spróbuj ponownie.",
+  "errors.bot_challenge_unavailable": "Weryfikacja bezpieczeństwa jest teraz niedostępna. Spróbuj ponownie za chwilę."
 }

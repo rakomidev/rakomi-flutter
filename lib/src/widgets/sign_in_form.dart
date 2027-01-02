@@ -11,9 +11,11 @@ import 'package:flutter/services.dart'
 import '../auth/auth_controller.dart';
 import '../auth/auth_event.dart';
 import '../auth/auth_state.dart';
+import '../auth/bot_challenge.dart';
 import '../auth/errors.dart';
 import '../auth/social_provider.dart';
 import '../internal/i18n.dart';
+import '../internal/turnstile.dart';
 import '../oauth/mfa.dart';
 import '../oauth/social_auth.dart';
 import 'provider.dart';
@@ -36,6 +38,11 @@ import 'provider.dart';
 /// - **MFA-TOTP**: any of the above that answers `mfaStepUpRequired` moves to
 ///   the authenticator-code step (`verifyMfaImpl`).
 ///
+/// **Bot challenge**: when the environment requires a Cloudflare Turnstile token
+/// on password sign-in, the form renders the widget on the web and enables the
+/// submit button once it is solved. On iOS and Android it renders none: pass a
+/// [turnstileTokenProvider].
+///
 /// Strings come from the SDK's dictionaries (`RakomiI18n`: en, pl, de, fr,
 /// es) in [locale], else the app's `Localizations` locale, else English.
 ///
@@ -53,6 +60,7 @@ class RakomiSignInForm extends StatefulWidget {
     this.onAuthenticated,
     this.style,
     this.locale,
+    this.turnstileTokenProvider,
   });
 
   final List<SocialProvider> providers;
@@ -63,6 +71,10 @@ class RakomiSignInForm extends StatefulWidget {
   /// suffix is ignored). Default: the language of the enclosing
   /// `Localizations`; an unsupported language renders English.
   final String? locale;
+
+  /// Supplies the Turnstile token of a password sign-in, asked once per submit.
+  /// When set, the form renders no widget of its own.
+  final BotChallengeTokenProvider? turnstileTokenProvider;
 
   @override
   State<RakomiSignInForm> createState() => _RakomiSignInFormState();
@@ -153,6 +165,14 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
   RakomiAuth? _auth;
   StreamSubscription<AuthState>? _stateSub;
 
+  /// The Turnstile widget to render (web, only when the environment asks).
+  BotChallengeConfig? _challenge;
+  String? _turnstileToken;
+  int _turnstileAttempt = 0;
+
+  /// The widget cannot run: submit stays possible and the server decides.
+  bool _turnstileUnavailable = false;
+
   /// States this form's own calls returned; the same objects also arrive on
   /// `authStateChanges` and are already handled.
   final Set<AuthState> _answered = Set<AuthState>.identity();
@@ -168,6 +188,7 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
       _stateSub?.cancel();
       _auth = auth;
       _stateSub = auth?.authStateChanges.listen(_onAuthState);
+      _loadChallenge();
     }
   }
 
@@ -206,6 +227,47 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
 
   String _t(String key, [Map<String, Object?>? params]) =>
       _i18n.t(key, params: params);
+
+  // ── Bot challenge ──────────────────────────────────────────────────────
+
+  Future<void> _loadChallenge({bool refresh = false}) async {
+    final auth = _auth;
+    if (auth == null ||
+        widget.turnstileTokenProvider != null ||
+        turnstileBuilder() == null) {
+      return;
+    }
+    final challenge = await auth.botChallenge(refresh: refresh);
+    if (!mounted || !identical(auth, _auth)) return;
+    setState(() => _challenge = challenge);
+  }
+
+  bool get _waitingForChallenge =>
+      _challenge != null && _turnstileToken == null && !_turnstileUnavailable;
+
+  Future<String?> _challengeToken() async {
+    final provider = widget.turnstileTokenProvider;
+    if (provider == null) return _turnstileToken;
+    try {
+      return await provider(BotChallengeAction.login);
+    } catch (_) {
+      return null; // No token: the server refuses if it needs one.
+    }
+  }
+
+  /// A token is single-use: whatever the answer, the next attempt needs a new
+  /// one.
+  void _renewChallenge(AuthState answer) {
+    setState(() {
+      _turnstileToken = null;
+      _turnstileUnavailable = false;
+      _turnstileAttempt++;
+    });
+    if (answer is AuthStateError &&
+        answer.error.reason == SdkErrorReason.challengeMissing) {
+      _loadChallenge(refresh: true);
+    }
+  }
 
   // ── Resend cooldown ────────────────────────────────────────────────────
 
@@ -296,11 +358,14 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
       _busy = true;
       _error = null;
     });
+    final turnstileToken = await _challengeToken();
     final state = await auth.signIn(
       email: _emailCtrl.text.trim(),
       password: _passwordCtrl.text,
+      turnstileToken: turnstileToken,
     );
     if (!mounted) return;
+    _renewChallenge(state);
     _handleSignInResult(state, _Flow.password);
   }
 
@@ -345,8 +410,9 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
     if (state is AuthStateError) {
       final e = state.error;
       if (e.code == SdkErrorCode.rateLimited &&
-          e.reason == SdkErrorReason.resendCooldown) {
-        // The code sent moments ago is still valid: ask for it.
+          e.reason == SdkErrorReason.resendCooldown &&
+          auth.hasPendingEmailOtp(email)) {
+        // This app asked for the code moments ago; it is still valid.
         _emailCodeCtrl.clear();
         setState(() {
           _busy = false;
@@ -506,7 +572,7 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
     ),
   );
 
-  Widget _primary(String label, VoidCallback onPressed) => _busy
+  Widget _primary(String label, VoidCallback? onPressed) => _busy
       ? _spinner()
       : (_isCupertino
             ? CupertinoButton.filled(onPressed: onPressed, child: Text(label))
@@ -613,10 +679,27 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
           autocorrect: false,
           enableSuggestions: false,
           textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _busy ? null : _signIn(auth),
+          onSubmitted: (_) =>
+              _busy || _waitingForChallenge ? null : _signIn(auth),
         ),
+        if (_challenge != null && turnstileBuilder() != null) ...<Widget>[
+          SizedBox(height: style.spacing),
+          turnstileBuilder()!(
+            siteKey: _challenge!.siteKey,
+            action: BotChallengeAction.login,
+            attempt: _turnstileAttempt,
+            onToken: (token) => setState(() {
+              _turnstileToken = token;
+              _turnstileUnavailable = false;
+            }),
+            onUnavailable: () => setState(() => _turnstileUnavailable = true),
+          ),
+        ],
         SizedBox(height: style.spacing * 1.5),
-        _primary(_t('sign_in.submit'), () => _signIn(auth)),
+        _primary(
+          _t('sign_in.submit'),
+          _waitingForChallenge ? null : () => _signIn(auth),
+        ),
         SizedBox(height: style.spacing),
         ExcludeSemantics(
           child: Text(_t('sign_in.or'), textAlign: TextAlign.center),
@@ -766,6 +849,10 @@ class _RakomiSignInFormState extends State<RakomiSignInForm> {
           default:
             return _t('errors.magic_link_not_requested');
         }
+      case SdkErrorCode.botChallengeFailed:
+        return e.reason == SdkErrorReason.challengeUnavailable
+            ? _t('errors.bot_challenge_unavailable')
+            : _t('errors.bot_challenge_failed');
       case SdkErrorCode.mfaStepUpUnavailable:
         return '${_t('mfa.unavailable.title')}. ${_t('mfa.unavailable.message')}';
       default:

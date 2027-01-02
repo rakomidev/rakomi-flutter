@@ -40,9 +40,9 @@
     },
     {
       "input": "https://api.rakomi.com/oauth/token/",
-      "expectedCanonical": "https://api.rakomi.com/oauth/token",
-      "rfc_section": "RFC 9449 §4.3 — RFC 3986 §6.2.2.3",
-      "rule": "strip trailing slash on non-root path"
+      "expectedCanonical": "https://api.rakomi.com/oauth/token/",
+      "rfc_section": "RFC 9449 §4.3 — RFC 3986 §6.2.2 (no trailing-slash folding)",
+      "rule": "trailing slash on non-root path is kept"
     },
     {
       "input": "https://api.rakomi.com/oauth/token%2Fxyz",
@@ -64,15 +64,33 @@
     },
     {
       "input": "https://api.rakomi.com//oauth//token",
-      "expectedCanonical": "https://api.rakomi.com/oauth/token",
-      "rfc_section": "RFC 9449 §4.3",
-      "rule": "collapse repeated slashes"
+      "expectedCanonical": "https://api.rakomi.com//oauth//token",
+      "rfc_section": "RFC 9449 §4.3 — RFC 3986 §6.2.2 (no slash collapsing)",
+      "rule": "repeated slashes are kept"
     },
     {
       "input": "https://api.rakomi.com/",
       "expectedCanonical": "https://api.rakomi.com/",
       "rfc_section": "RFC 9449 §4.3 (boundary: root path)",
       "rule": "root path preserved"
+    },
+    {
+      "input": "https://api.rakomi.com",
+      "expectedCanonical": "https://api.rakomi.com/",
+      "rfc_section": "RFC 9449 §4.3 — RFC 3986 §6.2.3",
+      "rule": "empty path is /"
+    },
+    {
+      "input": "https://api.rakomi.com/a",
+      "expectedCanonical": "https://api.rakomi.com/a",
+      "rfc_section": "RFC 9449 §4.3 (boundary: no trailing slash)",
+      "rule": "path without trailing slash"
+    },
+    {
+      "input": "https://api.rakomi.com//a",
+      "expectedCanonical": "https://api.rakomi.com//a",
+      "rfc_section": "RFC 9449 §4.3 — RFC 3986 §6.2.2 (no slash collapsing)",
+      "rule": "leading repeated slash is kept"
     },
     {
       "input": "https://[::1]:8443/oauth/token",
@@ -88,11 +106,28 @@
     },
     {
       "input": "HTTPS://API.RAKOMI.COM:443/oauth/token/?next=evil#x",
-      "expectedCanonical": "https://api.rakomi.com/oauth/token",
+      "expectedCanonical": "https://api.rakomi.com/oauth/token/",
       "rfc_section": "RFC 9449 §4.3 (combined)",
       "rule": "combined: scheme+host+port+query+fragment+trailing"
     }
   ],
+  "distinct_pairs": {
+    "note": "RFC 9449 §4.3 compares htu with syntax- and scheme-based normalisation only (RFC 3986 §6.2.2, §6.2.3). Each pair is two URLs whose canonical forms MUST differ: a trailing slash is not folded and repeated slashes are not collapsed. An implementation proves a pair by canonicalising both sides and asserting the results are unequal (prover output vs verifier comparison).",
+    "pairs": [
+      [
+        "https://api.rakomi.com/a",
+        "https://api.rakomi.com/a/"
+      ],
+      [
+        "https://api.rakomi.com//a",
+        "https://api.rakomi.com/a"
+      ],
+      [
+        "https://api.rakomi.com/a//b",
+        "https://api.rakomi.com/a/b"
+      ]
+    ]
+  },
   "jwk_thumbprint_vectors": {
     "note": "RFC 7638 JWK thumbprint golden vectors. Rotation is the FIRST time a port computes a `jkt` for a SELF-generated NEW key and trusts it to equal the server's TOFU bind, so a hand-rolled thumbprint that drifts (includes `alg`/`kid`, sorts wrong, pretty-prints) is a half-swap reached via canonicalization. Each native port's RFC 7638 implementation MUST reproduce these jkts byte-identically to jose's `calculateJwkThumbprint`. Canonical input is EXACTLY the required members for the key type, sorted by member-name code point, no whitespace: EC = {crv,kty,x,y}; OKP = {crv,kty,x}. NO `alg`/`kid`/`use`.",
     "vectors": [

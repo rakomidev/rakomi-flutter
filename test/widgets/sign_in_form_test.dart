@@ -208,7 +208,8 @@ void main() {
   group('email code', () {
     testWidgets('request, enter the code, signed in', (tester) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json(<String, Object?>{}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) => _tokens(),
         '/v1/auth/me': (r) =>
             _json(<String, Object?>{'id': 'usr_001', 'email': _email}),
@@ -236,6 +237,7 @@ void main() {
       expect(jsonDecode(h.to('/v1/auth/email-otp/verify').single.body), {
         'email': _email,
         'code': '123456',
+        'challenge': 'v1.handle',
       });
       expect(h.authenticated, 1);
     });
@@ -248,21 +250,48 @@ void main() {
       expect(h.to('/v1/auth/email-otp'), isEmpty);
     });
 
+    testWidgets(
+      'inside the resend cooldown of a code this app did not ask for: '
+      'that code is not asked for',
+      (tester) async {
+        final h = _Harness({
+          '/v1/auth/email-otp': (r) => _json(
+            <String, Object?>{
+              'code': 'ratelimit/resend_cooldown',
+              'details': <String, Object?>{'retryAfter': 3},
+            },
+            429,
+            {'retry-after': '3'},
+          ),
+        });
+        await _pumpApp(tester, h.app());
+        await tester.enterText(_field('Email'), _email);
+        await _tap(tester, _button('Email me a sign-in code'));
+
+        expect(find.text('Enter your code'), findsNothing);
+        expect(_button('Email me a sign-in code'), findsOneWidget);
+      },
+    );
+
     testWidgets('inside the resend cooldown: the code already sent is asked '
         'for and resend counts down the retryAfter', (tester) async {
+      var asked = 0;
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json(
-          <String, Object?>{
-            'code': 'ratelimit/resend_cooldown',
-            'details': <String, Object?>{'retryAfter': 3},
-          },
-          429,
-          {'retry-after': '3'},
-        ),
+        '/v1/auth/email-otp': (r) => asked++ == 0
+            ? _json(<String, Object?>{'challenge': 'v1.handle'})
+            : _json(
+                <String, Object?>{
+                  'code': 'ratelimit/resend_cooldown',
+                  'details': <String, Object?>{'retryAfter': 3},
+                },
+                429,
+                {'retry-after': '3'},
+              ),
       });
       await _pumpApp(tester, h.app());
       await tester.enterText(_field('Email'), _email);
       await _tap(tester, _button('Email me a sign-in code'));
+      await _tap(tester, _button('Send a new code'));
 
       expect(
         find.text(
@@ -283,7 +312,8 @@ void main() {
       tester,
     ) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json(<String, Object?>{}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) =>
             _json(<String, Object?>{'code': 'auth/invalid_credentials'}, 401),
       });
@@ -305,7 +335,8 @@ void main() {
     testWidgets('onAuthenticated fires once per session, again after a '
         'sign-out', (tester) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json({}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) => _tokens(),
         '/v1/auth/me': (r) =>
             _json(<String, Object?>{'id': 'usr_001', 'email': _email}),
@@ -364,7 +395,8 @@ void main() {
     // 10-digit code, and sends it whole, once, on submit.
     testWidgets('email code field takes 10 digits (AC: 23)', (tester) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json(<String, Object?>{}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) => _tokens(),
         '/v1/auth/me': (r) =>
             _json(<String, Object?>{'id': 'usr_001', 'email': _email}),
@@ -378,6 +410,7 @@ void main() {
       expect(jsonDecode(h.to('/v1/auth/email-otp/verify').single.body), {
         'email': _email,
         'code': '0123456789',
+        'challenge': 'v1.handle',
       });
       expect(h.authenticated, 1);
     });
@@ -386,7 +419,8 @@ void main() {
       tester,
     ) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json(<String, Object?>{}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) =>
             _json(<String, Object?>{'code': 'auth/invalid_credentials'}, 401),
       });
@@ -398,11 +432,15 @@ void main() {
       expect(jsonDecode(h.to('/v1/auth/email-otp/verify').single.body), {
         'email': _email,
         'code': '0123456789',
+        'challenge': 'v1.handle',
       });
     });
 
     testWidgets('a 7-digit code is refused before any request', (tester) async {
-      final h = _Harness({'/v1/auth/email-otp': (r) => _json({})});
+      final h = _Harness({
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
+      });
       await _pumpApp(tester, h.app());
       await tester.enterText(_field('Email'), _email);
       await _tap(tester, _button('Email me a sign-in code'));
@@ -413,7 +451,10 @@ void main() {
     });
 
     testWidgets('a short code is refused before any request', (tester) async {
-      final h = _Harness({'/v1/auth/email-otp': (r) => _json({})});
+      final h = _Harness({
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
+      });
       await _pumpApp(tester, h.app());
       await tester.enterText(_field('Email'), _email);
       await _tap(tester, _button('Email me a sign-in code'));
@@ -425,7 +466,8 @@ void main() {
 
     testWidgets('rate limited: says how long to wait', (tester) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json({}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) => _json(
           <String, Object?>{'code': 'ratelimit/too_many_requests'},
           429,
@@ -449,7 +491,8 @@ void main() {
       tester,
     ) async {
       final h = _Harness({
-        '/v1/auth/email-otp': (r) => _json({}),
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
         '/v1/auth/email-otp/verify': (r) => _mfaVerify(),
         '/v1/auth/mfa/verify-login': (r) => _tokens(),
       });
@@ -500,7 +543,10 @@ void main() {
     });
 
     testWidgets('back returns to the sign-in methods', (tester) async {
-      final h = _Harness({'/v1/auth/email-otp': (r) => _json({})});
+      final h = _Harness({
+        '/v1/auth/email-otp': (r) =>
+            _json(<String, Object?>{'challenge': 'v1.handle'}),
+      });
       await _pumpApp(tester, h.app());
       await tester.enterText(_field('Email'), _email);
       await _tap(tester, _button('Email me a sign-in code'));

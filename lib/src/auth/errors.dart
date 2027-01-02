@@ -35,6 +35,11 @@ enum SdkErrorCode {
   // [SdkErrorReason.requestExpired], [SdkErrorReason.otherAccount] or
   // [SdkErrorReason.accountSwitchDeclined]. Ask for a new link.
   magicLinkRefused,
+  // The environment requires a bot challenge (Cloudflare Turnstile) on this
+  // call and refused it (mirrors the JS SDKs' `BOT_CHALLENGE_FAILED`); the
+  // reason says why: [SdkErrorReason.challengeMissing],
+  // [SdkErrorReason.challengeInvalid] or [SdkErrorReason.challengeUnavailable].
+  botChallengeFailed,
   unknown,
 }
 
@@ -92,6 +97,16 @@ enum SdkErrorReason {
   // cannot be used. The session is ended; sign in again. With
   // [SdkErrorCode.refreshFailed].
   dpopKeyLost,
+  // Storage: the secure storage does not answer now (with
+  // [SdkErrorCode.storageError]). It says nothing about the session: nothing was
+  // sent or deleted, and the next `getToken()` reads again.
+  storageUnavailable,
+  // Bot challenge (with [SdkErrorCode.botChallengeFailed]): no token was sent;
+  // the token did not verify (expired, used before, solved on another page), so
+  // solve a new one; the check could not run now, so try again shortly.
+  challengeMissing,
+  challengeInvalid,
+  challengeUnavailable,
   // Generic
   network,
   unknown,
@@ -148,6 +163,14 @@ extension SdkErrorReasonWire on SdkErrorReason {
         return 'not_configured';
       case SdkErrorReason.dpopKeyLost:
         return 'dpop_key_lost';
+      case SdkErrorReason.storageUnavailable:
+        return 'storage_unavailable';
+      case SdkErrorReason.challengeMissing:
+        return 'missing';
+      case SdkErrorReason.challengeInvalid:
+        return 'invalid';
+      case SdkErrorReason.challengeUnavailable:
+        return 'unavailable';
       case SdkErrorReason.network:
         return 'network';
       case SdkErrorReason.unknown:
@@ -192,6 +215,8 @@ extension SdkErrorCodeWire on SdkErrorCode {
         return 'MFA_STEP_UP_UNAVAILABLE';
       case SdkErrorCode.magicLinkRefused:
         return 'MAGIC_LINK_REFUSED';
+      case SdkErrorCode.botChallengeFailed:
+        return 'BOT_CHALLENGE_FAILED';
       case SdkErrorCode.unknown:
         return 'UNKNOWN';
     }

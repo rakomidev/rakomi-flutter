@@ -20,10 +20,12 @@
 //     `Uri.authority` drops a default port (`hasPort == false`).
 //   - strip fragment AND query (RFC 9449 §4.3 — defends `?next=evil.com`) — we
 //     read scheme/authority/path only.
-//   - strip trailing slash on non-root path (RFC 3986 §6.2.2.3).
 //   - lowercase percent-encoded hex (`%2F` → `%2f`) (RFC 3986 §6.2.2.2).
 //   - resolve `.`/`..` segments (RFC 3986 §6.2.2.3) — Dart `Uri` does this.
-//   - collapse repeated slashes (`//`).
+//   - an empty path is `/` (RFC 3986 §6.2.3).
+//   - NO folding of a trailing `/` and NO collapsing of repeated `/`: `/a` and `/a/` are
+//     different targets, as are `//a` and `/a` (RFC 9449 §4.3 asks for the RFC 3986 §6.2.2 /
+//     §6.2.3 syntax- and scheme-based normalisation only).
 //   - IDN → Punycode (RFC 3987 §3.1 / RFC 5891) is NOT performed: the Dart core
 //     `Uri` parser does not punycode-encode a Unicode host, and adding an
 //     IDNA2008 runtime dependency would break the SDK's no-new-runtime-dep
@@ -54,16 +56,9 @@ String _lowercasePercentHex(String s) {
   );
 }
 
-String _collapsePath(String path) {
-  final collapsed = path.replaceAll(RegExp('/{2,}'), '/');
-  if (collapsed.length > 1 && collapsed.endsWith('/')) {
-    return collapsed.substring(0, collapsed.length - 1);
-  }
-  return collapsed;
-}
-
 /// Canonicalize [input] into an RFC 9449 §4.3 DPoP `htu`
-/// (scheme + authority + path; query/fragment + default port stripped).
+/// (scheme + authority + path; query/fragment + default port stripped; a trailing or
+/// repeated slash is kept).
 ///
 /// Behaviourally identical to the `@rakomi/node` / React Native SDK's
 /// `canonicalizeUrl` for
@@ -103,8 +98,9 @@ String canonicalizeUrl(
   final authority = url.authority; // host[:non-default-port], IPv6 bracketed
 
   // `url.path` keeps query/fragment out already (we never read them). Lowercase
-  // its percent-hex and collapse repeated + trailing slashes.
-  final normalizedPath = _collapsePath(_lowercasePercentHex(url.path));
+  // its percent-hex; an empty path is `/`. Slashes are kept as written.
+  final lowerPath = _lowercasePercentHex(url.path);
+  final normalizedPath = lowerPath.isEmpty ? '/' : lowerPath;
 
   return '$scheme://$authority$normalizedPath';
 }

@@ -6,6 +6,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rakomi_flutter/src/internal/jwt_verify.dart';
 import 'helpers/test_rsa_key.dart';
 
+/// [value] with an unused bit of its last character set: the same bytes.
+String withUnusedBit(String value) {
+  const alphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  final last = alphabet.indexOf(value[value.length - 1]);
+  return value.substring(0, value.length - 1) + alphabet[last + 1];
+}
+
 /// Signs with the seeded RSA test key of `helpers/test_rsa_key.dart`.
 void main() {
   late djw.RSAPrivateKey privateKey;
@@ -29,13 +37,53 @@ void main() {
     String alg = 'RS256',
     String kid = 'k1',
     String? typ = 'at+jwt',
+    Map<String, Object?> extraHeader = const <String, Object?>{},
   }) {
     final jwt = djw.JWT(
       claims,
-      header: <String, Object?>{'alg': alg, 'typ': ?typ, 'kid': kid},
+      header: <String, Object?>{
+        'alg': alg,
+        'typ': ?typ,
+        'kid': kid,
+        ...extraHeader,
+      },
     );
     return jwt.sign(privateKey, algorithm: djw.JWTAlgorithm.RS256);
   }
+
+  // RFC 7515 §4.1.11: a header with `crit` names extensions the verifier must
+  // understand. This SDK understands none.
+  group('crit (RFC 7515 §4.1.11) — refused whatever its value', () {
+    for (final crit in <Object?>[
+      <String>['exp'],
+      <String>['b64'],
+      <String>[],
+      null,
+      'exp',
+    ]) {
+      test('should-FAIL: crit $crit is refused (critRejected)', () {
+        final now = DateTime.now().toUtc();
+        final r = verifier.verify(
+          token: sign(
+            <String, Object?>{
+              'iss': 'https://api.rakomi.test',
+              'aud': 'pk_test_demo',
+              'sub': 'usr_001',
+              'iat': now.millisecondsSinceEpoch ~/ 1000,
+              'exp':
+                  now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/
+                  1000,
+            },
+            extraHeader: <String, Object?>{'crit': crit},
+          ),
+          jwks: <String, VerificationKey>{'k1': publicKey},
+          now: now,
+        );
+        expect(r, isA<JwtVerifyError>());
+        expect((r as JwtVerifyError).reason, JwtVerifyErrorReason.critRejected);
+      });
+    }
+  });
 
   group('typ (RFC 9068 §4) — only an access token verifies', () {
     Map<String, Object?> claims(DateTime now) => <String, Object?>{
@@ -380,6 +428,28 @@ void main() {
       );
     });
 
+    test('a token part that is not unpadded base64url is malformed', () {
+      final now = DateTime.now().toUtc();
+      final token = sign(<String, Object?>{
+        'iss': 'https://api.rakomi.test',
+        'aud': 'pk_test_demo',
+        'sub': 'u',
+        'iat': now.millisecondsSinceEpoch ~/ 1000,
+        'exp':
+            now.add(const Duration(minutes: 15)).millisecondsSinceEpoch ~/ 1000,
+      });
+      final keys = <String, VerificationKey>{'k1': publicKey};
+      expect(verifier.verify(token: token, jwks: keys), isA<JwtVerifyOk>());
+      for (final other in ['$token=', '$token\n', withUnusedBit(token)]) {
+        final r = verifier.verify(token: other, jwks: keys);
+        expect(
+          (r as JwtVerifyError).reason,
+          JwtVerifyErrorReason.malformed,
+          reason: jsonEncode(other.substring(token.length - 1)),
+        );
+      }
+    });
+
     test('nbf in the future rejected', () {
       final now = DateTime.now().toUtc();
       final future = now.add(const Duration(hours: 1));
@@ -432,6 +502,34 @@ void main() {
       'x': 'MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4',
       'y': '4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM',
     };
+
+    test('refuses a key member that is not unpadded base64url', () {
+      final ec = <String, Object?>{...ecP256, 'kid': 'e', 'alg': 'ES256'};
+      for (final (jwk, names) in [
+        (rsaJwk(), ['n', 'e']),
+        (ec, ['x', 'y']),
+      ]) {
+        expect(verificationKeyFromJwk(jwk), isNotNull);
+        for (final name in names) {
+          final value = jwk[name]! as String;
+          for (final other in <Object?>[
+            '$value!!',
+            '$value=',
+            '$value\n',
+            if (name != 'e') withUnusedBit(value),
+            '',
+            null,
+            1,
+          ]) {
+            expect(
+              verificationKeyFromJwk({...jwk, name: other}),
+              isNull,
+              reason: '$name ${jsonEncode(other)}',
+            );
+          }
+        }
+      }
+    });
 
     test('accepts RS256, PS256 and ES256 (P-256) signing keys, alg bound', () {
       expect(publicKey.alg, 'RS256');

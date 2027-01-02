@@ -1,3 +1,5 @@
+import 'dart:async' show TimeoutException;
+
 import 'package:http_parser/http_parser.dart' show parseHttpDate;
 
 /// How a failed refresh affects the session.
@@ -8,37 +10,45 @@ enum RefreshFailureKind {
   /// session ends locally and the token is never presented again.)
   transient,
 
-  /// The session is over: a 4xx naming `invalid_grant`, `invalid_client`,
-  /// `invalid_token`, `unauthorized_client` or `access_denied`, or one of
-  /// the API's own session-ending codes (`invalid_refresh_token`,
-  /// `session_expired`, `token_reuse_detected`, `race_condition_detected`,
-  /// and the 403s `user_blocked` and `pending_parental_consent`), or a bare
-  /// 401.
+  /// The session is over: a 4xx naming `invalid_grant`, `invalid_token`,
+  /// `unauthorized_client` or `invalid_client` (on a refresh: the client was
+  /// revoked, deactivated or deleted), or one of the API's own session-ending
+  /// codes (`invalid_refresh_token`, `refresh_expired`, `session_expired`,
+  /// `session_max_lifetime`, `session_inactive`, `token_reuse_detected`,
+  /// `race_condition_detected`, and the 403s `user_blocked`,
+  /// `pending_parental_consent` and `account_deletion_pending`). Not
+  /// `access_denied` or a bare 401 without an error code (a proxy or gateway
+  /// answer): they say nothing about the refresh token.
   definitive,
 
-  /// Any other 4xx — for example a 403 without a session-ending code, which a
-  /// proxy in front of the API can produce, or a 401 rejecting the publishable
-  /// key (see [isApiKeyRejection]). Not
+  /// Any other 4xx — for example `access_denied`, a bare 401, a 403 without a
+  /// session-ending code (a proxy in front of the API can produce these), or a
+  /// 401 rejecting the publishable key (see [isApiKeyRejection]). Not
   /// a reason to end the session, and not worth retrying at once either.
   rejected,
 }
 
 const Set<String> _definitiveOAuthErrors = <String>{
   'invalid_grant',
-  'invalid_client',
   'invalid_token',
   'unauthorized_client',
-  'access_denied',
+  // On a refresh a revoked, deactivated or deleted client answers
+  // `invalid_client`, which ends its sessions like `unauthorized_client`.
+  'invalid_client',
   // The API's own codes (`auth/…`, namespace dropped) for a refresh it refused
-  // because the session is gone. The 401s are definitive by status already;
-  // `user_blocked` and `pending_parental_consent` arrive as a 403, and the
+  // because the session is gone. Named here because a bare 401 no longer ends
+  // the session by status alone; `user_blocked` and `pending_parental_consent` arrive as a 403, and the
   // server has revoked the session before answering.
   'invalid_refresh_token',
+  'refresh_expired',
   'session_expired',
+  'session_max_lifetime',
+  'session_inactive',
   'token_reuse_detected',
   'race_condition_detected',
   'user_blocked',
   'pending_parental_consent',
+  'account_deletion_pending',
 };
 
 /// Upper bound on how long a server-supplied `Retry-After` holds off the next
@@ -63,6 +73,25 @@ bool isRefreshRetryOnceStatus(int status) =>
 /// margin covers the retry's own trip.
 const Duration refreshRetryOnceDeadline = Duration(seconds: 8);
 
+/// Starts timing a refresh; the returned function says how long ago that was:
+/// the larger of the wall clock's and the monotonic clock's answer. The wall
+/// clock can be set back and the monotonic one stops while the device sleeps;
+/// either alone could allow a retry the server already treats as reuse.
+Duration Function() startRefreshTimer({
+  DateTime Function() wallClock = DateTime.now,
+  Duration Function()? monotonicClock,
+}) {
+  final stopwatch = Stopwatch()..start();
+  final monotonic = monotonicClock ?? () => stopwatch.elapsed;
+  final startedAt = wallClock();
+  final startedMonotonic = monotonic();
+  return () {
+    final wall = wallClock().difference(startedAt);
+    final mono = monotonic() - startedMonotonic;
+    return wall > mono ? wall : mono;
+  };
+}
+
 /// `true` for a status that says "try again later": any 5xx, 429, 408.
 bool isTransientHttpStatus(int status) =>
     status >= 500 || status == 429 || status == 408;
@@ -86,7 +115,6 @@ RefreshFailureKind classifyRefreshFailure(int status, String? oauthError) {
     if (oauthError != null && _definitiveOAuthErrors.contains(oauthError)) {
       return RefreshFailureKind.definitive;
     }
-    if (status == 401) return RefreshFailureKind.definitive;
   }
   return RefreshFailureKind.rejected;
 }
@@ -144,10 +172,12 @@ String? refreshErrorCode(Object? body) {
 Duration refreshHoldFor(Duration retryAfter) =>
     retryAfter > maxRefreshRetryAfter ? maxRefreshRetryAfter : retryAfter;
 
-/// `true` when a transport failure proves the refresh request never left: the
-/// connection was refused, the host did not resolve, or the network was
-/// unreachable, all before the request was written. [offline] is the
-/// platform's connectivity flag read BEFORE the send (`adapter.online`).
+/// `true` when a refresh request that failed with [error] counts as never
+/// sent: the client took it and did not read it ([notSent], see
+/// `sendAbortable`), or the platform's connectivity flag, read BEFORE the send
+/// (`adapter.online`), said [offline]. The flag is the one exception to proof from the transport. It
+/// can be wrong, but without it every refresh tried with no network would be
+/// presumed lost, and the session would end.
 ///
 /// THE ONE RULE for a refresh whose answer may have been lost (the same in every
 /// Rakomi client SDK, see the docs page "A refresh whose answer was lost"):
@@ -167,16 +197,11 @@ Duration refreshHoldFor(Duration retryAfter) =>
 ///
 /// A timeout, a reset or any other failure is no proof that the request never
 /// left, whatever the connectivity flag says afterwards.
-bool isRequestNeverSent(Object error, {bool offline = false}) {
-  final text = error.toString().toLowerCase();
-  if (text.contains('timeoutexception') || text.contains('timed out')) {
-    return false;
-  }
-  if (offline) return true;
-  return text.contains('connection refused') ||
-      text.contains('failed host lookup') ||
-      text.contains('network is unreachable') ||
-      text.contains('no route to host') ||
-      text.contains('nodename nor servname') ||
-      text.contains('name or service not known');
+bool isRequestNeverSent(
+  Object error, {
+  required bool notSent,
+  bool offline = false,
+}) {
+  if (error is TimeoutException) return false;
+  return notSent || offline;
 }
