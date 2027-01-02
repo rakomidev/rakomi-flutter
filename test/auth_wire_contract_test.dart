@@ -45,6 +45,14 @@ class _NullJwksStorage implements JwksStorage {
 /// [handlers] maps an exact request path to a responder; `/.well-known/jwks.json`
 /// is always served from the shared test fixture so a successful sign-in can
 /// verify the returned access token exactly like production does.
+const _kChallenge = 'v1.handle';
+
+/// Asks for a code for john@example.com, then enters [code].
+Future<AuthState> _verifyAsked(RakomiAuth auth, {required String code}) async {
+  await auth.signInWithEmailOtp('john@example.com');
+  return auth.verifyEmailOtp(email: 'john@example.com', code: code);
+}
+
 ({RakomiAuth auth, List<http.Request> requests}) _buildAuth(
   Map<String, http.Response Function(http.Request)> handlers,
 ) {
@@ -63,7 +71,9 @@ class _NullJwksStorage implements JwksStorage {
     final handler = handlers[r.url.path];
     if (handler != null) return handler(r);
     return http.Response(
-      '{}',
+      r.url.path == '/v1/auth/email-otp'
+          ? '{"challenge":"$_kChallenge"}'
+          : '{}',
       200,
       headers: <String, String>{'content-type': 'application/json'},
     );
@@ -591,7 +601,8 @@ void main() {
       'email OTP posts to /v1/auth/email-otp (no /send suffix) with X-API-Key',
       () async {
         final built = _buildAuth({
-          '/v1/auth/email-otp': (r) => http.Response('{}', 200),
+          '/v1/auth/email-otp': (r) =>
+              http.Response('{"challenge":"v1.handle"}', 200),
         });
         await built.auth.signInWithEmailOtp('john@example.com');
         expect(
@@ -813,8 +824,7 @@ void main() {
     final flows = <String, Future<AuthState> Function(RakomiAuth)>{
       '/v1/auth/login': (a) =>
           a.signIn(email: 'john@example.com', password: 'hunter2-secret'),
-      '/v1/auth/email-otp/verify': (a) =>
-          a.verifyEmailOtp(email: 'john@example.com', code: '123456'),
+      '/v1/auth/email-otp/verify': (a) => _verifyAsked(a, code: '123456'),
     };
     final tokens = <String, String Function()>{
       'bad signature': _badSignatureAccessToken,
@@ -869,16 +879,14 @@ void main() {
       'posts email + code with X-API-Key; next_step:authenticated signs in',
       () async {
         final built = _buildAuth({path: (r) => _tokenResponse()});
-        final state = await built.auth.verifyEmailOtp(
-          email: 'john@example.com',
-          code: '012345',
-        );
+        final state = await _verifyAsked(built.auth, code: '012345');
         expect(state, isA<AuthStateAuthenticated>());
         final call = built.requests.firstWhere((r) => r.url.path == path);
         expect(call.headers['X-API-Key'], _kPublishableKey);
         expect(jsonDecode(call.body), <String, Object?>{
           'email': 'john@example.com',
           'code': '012345',
+          'challenge': _kChallenge,
         });
       },
     );
@@ -887,10 +895,7 @@ void main() {
       final built = _buildAuth({
         path: (r) => _tokenResponse(nextStep: 'mfa_setup_required'),
       });
-      final state = await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '123456',
-      );
+      final state = await _verifyAsked(built.auth, code: '123456');
       expect(state, isA<AuthStateAuthenticated>());
     });
 
@@ -909,23 +914,38 @@ void main() {
             headers: <String, String>{'content-type': 'application/json'},
           ),
         });
-        final state = await built.auth.verifyEmailOtp(
-          email: 'john@example.com',
-          code: '123456',
-        );
+        final state = await _verifyAsked(built.auth, code: '123456');
         final error = (state as AuthStateError).error;
         expect(error.code, SdkErrorCode.mfaStepUpRequired);
         expect(error.errorMessage, 'mct_otp');
       },
     );
 
+    test('a code this app asked for nobody or somebody else is refused before '
+        'any request', () async {
+      final built = _buildAuth({path: (r) => _tokenResponse()});
+      Future<void> refused(String email) async {
+        final state = await built.auth.verifyEmailOtp(
+          email: email,
+          code: '123456',
+        );
+        final error = (state as AuthStateError).error;
+        expect(error.code, SdkErrorCode.invalidCredentials);
+        expect(error.errorMessage, 'otp_not_requested');
+        expect(built.auth.hasPendingEmailOtp(email), isFalse);
+      }
+
+      await refused('john@example.com');
+      await built.auth.signInWithEmailOtp('john@example.com');
+      expect(built.auth.hasPendingEmailOtp(' John@example.com'), isTrue);
+      await refused('jane@example.com');
+      expect(built.requests.any((r) => r.url.path == path), isFalse);
+    });
+
     // An email code is 6 or 10 digits.
     test('a 10-digit code is sent as typed', () async {
       final built = _buildAuth({path: (r) => _tokenResponse()});
-      await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '0123456789',
-      );
+      await _verifyAsked(built.auth, code: '0123456789');
       final sent = built.requests.where((r) => r.url.path == path).toList();
       expect(sent, hasLength(1));
       expect(
@@ -939,10 +959,7 @@ void main() {
       () async {
         for (final code in ['12345', '1234567', '123456789', '12345678901']) {
           final built = _buildAuth({path: (r) => _tokenResponse()});
-          final state = await built.auth.verifyEmailOtp(
-            email: 'john@example.com',
-            code: code,
-          );
+          final state = await _verifyAsked(built.auth, code: code);
           final error = (state as AuthStateError).error;
           expect(error.code, SdkErrorCode.invalidCredentials, reason: code);
           expect(error.errorMessage, 'otp_format', reason: code);
@@ -955,10 +972,7 @@ void main() {
       'a code that is not 6 or 10 digits is refused before any request',
       () async {
         final built = _buildAuth({path: (r) => _tokenResponse()});
-        final state = await built.auth.verifyEmailOtp(
-          email: 'john@example.com',
-          code: '12a456',
-        );
+        final state = await _verifyAsked(built.auth, code: '12a456');
         final error = (state as AuthStateError).error;
         expect(error.code, SdkErrorCode.invalidCredentials);
         expect(error.errorMessage, 'otp_format');
@@ -972,10 +986,7 @@ void main() {
         final built = _buildAuth({
           path: (r) => problem(401, 'auth/invalid_credentials'),
         });
-        final state = await built.auth.verifyEmailOtp(
-          email: 'john@example.com',
-          code: '123456',
-        );
+        final state = await _verifyAsked(built.auth, code: '123456');
         final error = (state as AuthStateError).error;
         expect(error.code, SdkErrorCode.invalidCredentials);
         expect(error.errorMessage, 'otp_invalid');
@@ -988,10 +999,7 @@ void main() {
         path: (r) =>
             problem(429, 'ratelimit/too_many_requests', retryAfter: '75'),
       });
-      final state = await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '123456',
-      );
+      final state = await _verifyAsked(built.auth, code: '123456');
       final error = (state as AuthStateError).error;
       expect(error.code, SdkErrorCode.rateLimited);
       expect(error.reason, SdkErrorReason.network);
@@ -1002,10 +1010,7 @@ void main() {
       final built = _buildAuth({
         path: (r) => problem(403, 'sso/login_enforced'),
       });
-      final state = await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '123456',
-      );
+      final state = await _verifyAsked(built.auth, code: '123456');
       final error = (state as AuthStateError).error;
       expect(error.code, SdkErrorCode.signInFailed);
       expect(error.errorMessage, 'sso/login_enforced');
@@ -1024,10 +1029,7 @@ void main() {
           headers: <String, String>{'content-type': 'application/json'},
         ),
       });
-      final state = await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '123456',
-      );
+      final state = await _verifyAsked(built.auth, code: '123456');
       final error = (state as AuthStateError).error;
       expect(error.code, SdkErrorCode.signInFailed);
       expect(error.errorMessage, 'unsupported_next_step');
@@ -1035,10 +1037,7 @@ void main() {
 
     test('a 5xx is networkError', () async {
       final built = _buildAuth({path: (r) => http.Response('oops', 503)});
-      final state = await built.auth.verifyEmailOtp(
-        email: 'john@example.com',
-        code: '123456',
-      );
+      final state = await _verifyAsked(built.auth, code: '123456');
       final error = (state as AuthStateError).error;
       expect(error.code, SdkErrorCode.networkError);
       expect(error.httpStatus, 503);
@@ -1129,7 +1128,8 @@ void main() {
           'old error', () async {
         var status = 429;
         final built = _buildAuth({
-          entry.key: (r) => http.Response('{}', status),
+          entry.key: (r) =>
+              http.Response('{"challenge":"$_kChallenge"}', status),
         });
         expect(await entry.value(built.auth), isA<AuthStateError>());
         status = 200;

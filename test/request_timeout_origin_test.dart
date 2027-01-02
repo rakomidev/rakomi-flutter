@@ -155,7 +155,7 @@ void main() {
         );
         await aborted.future.timeout(const Duration(seconds: 2));
         expect(client.request!.method, 'POST');
-        expect(client.request is http.AbortableRequest, isTrue);
+        expect(client.request, isA<http.Abortable>());
         // The answer the server finally sends is not received by anyone.
         client.answerLate();
         await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -271,6 +271,55 @@ void main() {
         auth.dispose();
       },
     );
+
+    for (final (label, wallStep, monotonicStep) in [
+      (
+        'the wall clock is set back',
+        const Duration(minutes: -1),
+        const Duration(milliseconds: 8001),
+      ),
+      (
+        'the monotonic clock stands still',
+        const Duration(milliseconds: 8001),
+        Duration.zero,
+      ),
+    ]) {
+      test('no retry past the 8 s deadline when $label', () async {
+        final adapter = FakeRakomiNativeAdapter();
+        var refreshCalls = 0;
+        var wall = DateTime.utc(2026);
+        var monotonic = Duration.zero;
+        final auth = _auth(
+          http_test.MockClient((r) async {
+            if (r.url.path == '/v1/auth/refresh') {
+              refreshCalls++;
+              wall = wall.add(wallStep);
+              monotonic += monotonicStep;
+              return http.Response('{}', 500);
+            }
+            return http.Response('{}', 200);
+          }),
+          adapter,
+        );
+        auth.refreshTimer = () => startRefreshTimer(
+          wallClock: () => wall,
+          monotonicClock: () => monotonic,
+        );
+        final events = <AuthEvent>[];
+        auth.events.listen(events.add);
+        await adapter.storageWrite(_kRefreshKey, 'rt_stored');
+        await auth
+            .refreshTokens()
+            .catchError((Object _) => null)
+            .timeout(const Duration(seconds: 5));
+        expect(refreshCalls, 1);
+        expect(
+          events.map((e) => e.errorMessage),
+          contains('refresh_outcome_unknown'),
+        );
+        auth.dispose();
+      });
+    }
 
     test('with no caller value a refresh times out after 6 s and its retry '
         'is sent inside the 8 s deadline', () {

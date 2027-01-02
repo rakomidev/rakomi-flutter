@@ -219,10 +219,21 @@ class JwksCache {
   /// Public seam: clear cache + force next-call refetch. Used by:
   /// - kid-miss retry
   /// - future SSE/CAEP push invalidation
+  ///
+  /// Never throws: a key the storage does not delete stops neither the others
+  /// nor the end of a session.
   Future<void> invalidate() async {
     _cached = null;
-    await storage.deleteKey(jwksCacheKey(tenantId, host: _host));
-    await storage.deleteKey(jwksEtagKey(tenantId, host: _host));
-    await storage.deleteKey(jwksFetchedAtKey(tenantId, host: _host));
+    for (final key in <String>[
+      jwksCacheKey(tenantId, host: _host),
+      jwksEtagKey(tenantId, host: _host),
+      jwksFetchedAtKey(tenantId, host: _host),
+    ]) {
+      try {
+        await storage.deleteKey(key);
+      } catch (_) {
+        // Public keys: one that stays expires on its own.
+      }
+    }
   }
 }

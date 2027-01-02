@@ -12,6 +12,7 @@
 
 import 'dart:convert' show jsonDecode, utf8;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import '../internal/http_client.dart';
@@ -608,7 +609,7 @@ class RakomiOrganizations {
     var url = Uri.parse('$_apiBaseUrl$path');
     if (query.isNotEmpty) url = url.replace(queryParameters: query);
     final headers = <String, String>{
-      'User-Agent': _userAgent,
+      if (!kIsWeb) 'User-Agent': _userAgent,
       'Accept': 'application/json',
     };
     if (authenticated) {

@@ -2,6 +2,41 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.7 → 0.8
+
+Update the dependency to `rakomi_flutter: 0.8.0` (exact pin on the 0.x line).
+
+### A sign-in code works only in the app instance that asked for it
+
+The API checks a code only together with the challenge of its request. `signInWithEmailOtp` keeps that challenge in memory and
+`verifyEmailOtp` sends it, so call both on the same `RakomiAuth` and for the same address. After an app restart, or for another
+address, `verifyEmailOtp` returns `invalidCredentials` (`otp_not_requested`) and sends nothing: ask for a new code.
+`hasPendingEmailOtp(email)` tells whether a code can be entered. `RakomiSignInForm` does all of this itself. Versions before 0.8.0
+send no challenge, and the API refuses their codes.
+
+### New error codes and reasons
+
+A `switch` over all values needs the new cases: `SdkErrorCode.botChallengeFailed`, and `SdkErrorReason.storageUnavailable`,
+`challengeMissing`, `challengeInvalid` and `challengeUnavailable`.
+
+With `storageUnavailable` the secure storage does not answer now and the session is kept. Do not send the user to the sign-in
+page for it; the next `getToken()` reads the storage again.
+
+### `maxAge: 0` and `prompt=login` need a new sign-in
+
+Both accept only a sign-in made after the app started the authorization request. A sign-in from the last five minutes no longer
+passes for `maxAge: 0`. Nothing to change unless your app relied on that window.
+
+### A refresh answered with `access_denied` or a bare `401` keeps the session
+
+Neither says that the refresh token is dead, so the session and the stored token stay and the error is reported. If your app
+signed the user out on every failed refresh, do it only when `authState` is signed out.
+
+### DPoP: `htu` keeps the path as written
+
+A trailing `/` and repeated `/` are no longer removed: `/a` and `/a/` are different targets. A server of your own that checks
+the proof compares `htu` with the exact URL of the request.
+
 ## 0.6 → 0.7
 
 Update the dependency to `rakomi_flutter: 0.7.1` (exact pin on the 0.x line).

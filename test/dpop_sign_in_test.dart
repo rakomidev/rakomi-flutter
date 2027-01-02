@@ -35,6 +35,9 @@ class _KeystoreSigner implements NativeDpopSigner {
   int destroyed = 0;
   bool failSigning = false;
 
+  /// The key store does not answer at all.
+  bool unavailable = false;
+
   /// Signatures made so far; with [failFrom] set, the one with that number
   /// (1-based) and every later one fail.
   int signs = 0;
@@ -42,6 +45,7 @@ class _KeystoreSigner implements NativeDpopSigner {
 
   @override
   Future<({String x, String y})> publicCoordinates() async {
+    if (unavailable) throw StateError('key store unavailable');
     String coord(int salt) {
       final b = Uint8List(32);
       for (var i = 0; i < 32; i++) {
@@ -252,9 +256,12 @@ void main() {
         'own route', () async {
       final signer = _KeystoreSigner(7);
       final b = _build({
+        '/v1/auth/email-otp': (_) =>
+            http.Response('{"challenge":"v1.handle"}', 200),
         '/v1/auth/email-otp/verify': (_) => _tokens(),
         '/v1/auth/mfa/verify-login': (_) => _tokens(),
       }, signer: signer);
+      await b.auth.signInWithEmailOtp('john@example.com');
       await b.auth.verifyEmailOtp(email: 'john@example.com', code: '123456');
       expect(
         _segment(_proofOf(b.to('/v1/auth/email-otp/verify').single)!, 1)['htu'],
@@ -306,6 +313,8 @@ void main() {
       final signer = _KeystoreSigner(7)..failSigning = true;
       final b = _build({
         '/v1/auth/login': (_) => _tokens(),
+        '/v1/auth/email-otp': (_) =>
+            http.Response('{"challenge":"v1.handle"}', 200),
         '/v1/auth/email-otp/verify': (_) => _tokens(),
       }, signer: signer);
       final state = await _login(b);
@@ -314,6 +323,7 @@ void main() {
         (state as AuthStateError).error.errorMessage,
         'dpop_prover_unavailable',
       );
+      await b.auth.signInWithEmailOtp('john@example.com');
       await b.auth.verifyEmailOtp(email: 'john@example.com', code: '123456');
       expect(b.to('/v1/auth/login'), isEmpty);
       expect(b.to('/v1/auth/email-otp/verify'), isEmpty);
@@ -516,6 +526,40 @@ void main() {
       expect(await adapter.storageRead(refreshTokenKey(_kTenant)), isNull);
       expect(await adapter.storageRead(dpopJktKey(_kTenant)), isNull);
       expect(lost.destroyed, 1);
+      second.auth.dispose();
+    });
+
+    test('the key store does not answer: the session stays, nothing is '
+        'sent, and it goes on with the same key', () async {
+      final adapter = FakeRakomiNativeAdapter();
+      final first = _build(
+        {'/v1/auth/login': (_) => _tokens()},
+        signer: _KeystoreSigner(7),
+        adapter: adapter,
+      );
+      await _login(first);
+      first.auth.dispose();
+
+      final signer = _KeystoreSigner(7)..unavailable = true;
+      final second = _build(
+        {'/v1/auth/refresh': (_) => _tokens()},
+        signer: signer,
+        adapter: adapter,
+      );
+      await second.auth.hydrate();
+      expect(second.to('/v1/auth/refresh'), isEmpty);
+      expect(
+        (second.auth.authState as AuthStateError).error.errorMessage,
+        'dpop_prover_unavailable',
+      );
+      expect(await adapter.storageRead(refreshTokenKey(_kTenant)), isNotNull);
+      expect(signer.destroyed, 0);
+
+      signer.unavailable = false;
+      expect(await second.auth.getToken(), isNotNull);
+      expect(second.auth.authState, isA<AuthStateAuthenticated>());
+      expect(second.auth.isDpopBound, isTrue);
+      expect(_proofOf(second.to('/v1/auth/refresh').single), isNotNull);
       second.auth.dispose();
     });
 

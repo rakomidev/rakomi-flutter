@@ -45,5 +45,7 @@
   "errors.sign_in_failed": "Die Anmeldung ist fehlgeschlagen. Versuchen Sie es erneut oder wählen Sie eine andere Methode.",
   "errors.magic_link_not_requested": "Dieser Anmeldelink wurde nicht auf diesem Gerät angefordert, oder die Anforderung ist abgelaufen. Fordern Sie einen neuen an.",
   "errors.magic_link_other_account": "Dieser Anmeldelink gilt für eine andere E-Mail-Adresse. Fordern Sie einen neuen an.",
-  "errors.magic_link_account_switch": "Auf diesem Gerät ist ein anderes Konto angemeldet. Melden Sie sich zuerst ab und öffnen Sie den Link dann erneut."
+  "errors.magic_link_account_switch": "Auf diesem Gerät ist ein anderes Konto angemeldet. Melden Sie sich zuerst ab und öffnen Sie den Link dann erneut.",
+  "errors.bot_challenge_failed": "Die Sicherheitsprüfung war nicht erfolgreich. Bitte erneut versuchen.",
+  "errors.bot_challenge_unavailable": "Die Sicherheitsprüfung ist gerade nicht verfügbar. Bitte gleich noch einmal versuchen."
 }

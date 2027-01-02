@@ -696,7 +696,7 @@ void main() {
         expect(canonicalizeUrl(input), expected, reason: 'case: $rule');
         asserted += 1;
       }
-      expect(asserted, 13, reason: 'all 13 reachable ASCII vectors asserted');
+      expect(asserted, 16, reason: 'all 16 reachable ASCII vectors asserted');
       expect(skipped, 2, reason: 'exactly the 2 IDN/NFC vectors are skipped');
     });
 
@@ -710,7 +710,7 @@ void main() {
         );
         expect(
           golden['expectedCanonical'],
-          'https://api.rakomi.com/oauth/token',
+          'https://api.rakomi.com/oauth/token/',
         );
         // Through the session's resolveProof (the path the refresh actually uses).
         final session = DpopSession(
@@ -724,6 +724,43 @@ void main() {
           '/oauth/token/?next=evil#x',
         );
         expect(_decodeProof(proof).payload['htu'], golden['expectedCanonical']);
+      },
+    );
+
+    test('flutter_canonicalizeUrl_keeps_the_shared_distinct_pairs_apart', () {
+      // RFC 9449 §4.3: no trailing-slash folding, no slash collapsing (verifier comparison).
+      final f = File('test/fixtures/dpop-canonicalization-parity-vectors.json');
+      final json = jsonDecode(f.readAsStringSync()) as Map<String, Object?>;
+      final pairs =
+          ((json['distinct_pairs'] as Map<String, Object?>)['pairs'] as List)
+              .cast<List<Object?>>();
+      expect(pairs.length, greaterThanOrEqualTo(3));
+      for (final p in pairs) {
+        expect(
+          canonicalizeUrl(p[0] as String),
+          isNot(canonicalizeUrl(p[1] as String)),
+          reason: 'pair: ${p[0]} / ${p[1]}',
+        );
+      }
+    });
+
+    test(
+      'flutter_prover_output_keeps_a_trailing_and_a_repeated_slash',
+      () async {
+        final session = DpopSession(
+          prover: NativeKeystoreDpopProver(
+            signer: _PointyCastleEs256Signer.generate(),
+          ),
+          baseUrl: 'https://api.rakomi.com',
+        );
+        Future<Object?> htu(String path) async => _decodeProof(
+          await session.resolveProof('POST', path),
+        ).payload['htu'];
+        expect(await htu('/a'), 'https://api.rakomi.com/a');
+        expect(await htu('/a/'), 'https://api.rakomi.com/a/');
+        expect(await htu('//a'), 'https://api.rakomi.com//a');
+        expect(await htu('/a'), isNot(await htu('/a/')));
+        expect(await htu('//a'), isNot(await htu('/a')));
       },
     );
 
@@ -788,6 +825,78 @@ void main() {
         DpopRefreshErrorClass.invalidRefreshToken,
       );
     });
+
+    // Every session-ending code the API answers on the DPoP-bound path ends the
+    // session (status, code without the `auth/` prefix, as the parser reads it).
+    const definitive = <(int, String)>[
+      (400, 'invalid_grant'),
+      (401, 'invalid_token'),
+      (400, 'unauthorized_client'),
+      (401, 'invalid_client'),
+      (401, 'invalid_refresh_token'),
+      (401, 'refresh_expired'),
+      (401, 'session_expired'),
+      (401, 'session_max_lifetime'),
+      (401, 'session_inactive'),
+      (401, 'token_reuse_detected'),
+      (409, 'race_condition_detected'),
+      (403, 'user_blocked'),
+      (403, 'pending_parental_consent'),
+      (403, 'account_deletion_pending'),
+    ];
+    for (final (status, code) in definitive) {
+      test(
+        'definitive_${code}_${status}_maps_to_invalid_refresh_token_class',
+        () async {
+          final session = _boundSessionFrom(
+            NativeKeystoreDpopProver(
+              signer: _PointyCastleEs256Signer.generate(),
+            ),
+          );
+          final poster = _FakePoster([
+            _FakeResponse(statusCode: status, oauthError: code),
+          ]);
+          final outcome = await refreshWithDpop(
+            post: poster.post,
+            tokenEndpoint: kTokenEndpoint,
+            refreshToken: 'rt',
+            session: session,
+          );
+          expect(
+            outcome.error!.errorClass,
+            DpopRefreshErrorClass.invalidRefreshToken,
+          );
+          expect(poster.calls, hasLength(1));
+        },
+      );
+    }
+
+    // `access_denied` and a bare 401 (a proxy or gateway answer) say nothing
+    // about the refresh token: the session is kept (network class, with status).
+    const keeps = <(int, String?)>[(403, 'access_denied'), (401, null)];
+    for (final (status, code) in keeps) {
+      test(
+        'non_definitive_${code ?? 'bare'}_${status}_keeps_the_session',
+        () async {
+          final session = _boundSessionFrom(
+            NativeKeystoreDpopProver(
+              signer: _PointyCastleEs256Signer.generate(),
+            ),
+          );
+          final poster = _FakePoster([
+            _FakeResponse(statusCode: status, oauthError: code),
+          ]);
+          final outcome = await refreshWithDpop(
+            post: poster.post,
+            tokenEndpoint: kTokenEndpoint,
+            refreshToken: 'rt',
+            session: session,
+          );
+          expect(outcome.error!.errorClass, DpopRefreshErrorClass.network);
+          expect(outcome.error!.statusCode, status);
+        },
+      );
+    }
 
     test('bearer_refresh_returns_attachedProof_false', () async {
       final poster = _FakePoster([_bearerTokens()]);

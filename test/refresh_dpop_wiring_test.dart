@@ -79,6 +79,39 @@ class _FailingSigner implements NativeDpopSigner {
       throw StateError('enclave unavailable');
 }
 
+class _CountingDestroySigner implements NativeDpopSigner {
+  _CountingDestroySigner(this._delegate, this._onDestroy);
+  final NativeDpopSigner _delegate;
+  final void Function() _onDestroy;
+  @override
+  Future<({String x, String y})> publicCoordinates() =>
+      _delegate.publicCoordinates();
+  @override
+  Future<void> destroyKey() async => _onDestroy();
+  @override
+  Future<Uint8List> signEs256(Uint8List signingInput) =>
+      _delegate.signEs256(signingInput);
+}
+
+/// Signs the first [_okSigns] inputs, then fails like an unavailable keystore.
+class _FailsAfterSigner implements NativeDpopSigner {
+  _FailsAfterSigner(this._delegate, this._okSigns);
+  final NativeDpopSigner _delegate;
+  final int _okSigns;
+  int _signs = 0;
+  @override
+  Future<({String x, String y})> publicCoordinates() =>
+      _delegate.publicCoordinates();
+  @override
+  Future<void> destroyKey() async {}
+  @override
+  Future<Uint8List> signEs256(Uint8List signingInput) {
+    _signs += 1;
+    if (_signs > _okSigns) throw StateError('enclave unavailable');
+    return _delegate.signEs256(signingInput);
+  }
+}
+
 /// Build a `RakomiAuth` wired to a capturing mock server. [onRefresh] returns the
 /// response for `POST /v1/auth/refresh`; the outbound request is recorded.
 ({RakomiAuth auth, List<http.Request> refreshCalls}) _buildAuth({
@@ -248,6 +281,107 @@ void main() {
       // And the refresh did NOT succeed (state is not Authenticated).
       expect(built.auth.authState, isNot(isA<AuthStateAuthenticated>()));
 
+      built.auth.dispose();
+    },
+  );
+
+  test(
+    'bound_session_with_failing_signer_keeps_the_session (refresh token and key stay)',
+    () async {
+      var destroyed = 0;
+      final built = _buildAuth(
+        onRefresh: (_) => http.Response('{}', 200),
+        dpopSession: _boundSession(
+          _CountingDestroySigner(
+            _FailingSigner(_StubSigner(13)),
+            () => destroyed += 1,
+          ),
+        ),
+      );
+      await _seedRefreshToken(built.auth);
+      final events = <AuthEvent>[];
+      final sub = built.auth.events.listen(events.add);
+
+      await built.auth.refreshTokens();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(built.refreshCalls, isEmpty);
+      // No local sign-out: the unspent refresh token and the DPoP key stay,
+      // so a later refresh can succeed once the keystore is usable again.
+      expect(
+        await built.auth.adapter.storageRead(
+          'rakomi.v1.refresh_token.$_kTenant',
+        ),
+        'rt_seed',
+      );
+      expect(destroyed, 0, reason: 'the DPoP key is not deleted');
+      final state = built.auth.authState;
+      expect(state, isA<AuthStateError>());
+      final err = (state as AuthStateError).error;
+      expect(err.code, SdkErrorCode.refreshFailed);
+      expect(err.errorMessage, 'auth/dpop_prover_unavailable');
+      final failed = events
+          .where((e) => e.type == AuthEventType.refreshFailed)
+          .toList();
+      expect(failed, hasLength(1));
+      expect(failed.single.severity, AuthEventSeverity.warning);
+      expect(failed.single.errorMessage, 'auth/dpop_prover_unavailable');
+
+      await sub.cancel();
+      built.auth.dispose();
+    },
+  );
+
+  // The one case where keeping the token would be dangerous: the first request
+  // reached the server (a 500, after which the token may already be rotated)
+  // and the signer fails on the immediate retry. The outcome is unknown, so the
+  // token is dropped and never presented again — not kept as a prover failure.
+  test(
+    'a 500 then a signer failure on the retry: refresh_outcome_unknown, the token is dropped',
+    () async {
+      final built = _buildAuth(
+        onRefresh: (_) => http.Response(
+          jsonEncode({'error': 'server_error'}),
+          500,
+          headers: {'content-type': 'application/json'},
+        ),
+        dpopSession: _boundSession(_FailsAfterSigner(_StubSigner(17), 1)),
+      );
+      await _seedRefreshToken(built.auth);
+      final events = <AuthEvent>[];
+      final sub = built.auth.events.listen(events.add);
+
+      Object? error;
+      try {
+        await built.auth.refreshTokens();
+      } catch (e) {
+        error = e;
+      }
+      await Future<void>.delayed(Duration.zero);
+
+      expect(built.refreshCalls, hasLength(1));
+      expect(
+        await built.auth.adapter.storageRead(
+          'rakomi.v1.refresh_token.$_kTenant',
+        ),
+        isNull,
+        reason: 'a token that may have been rotated is never kept',
+      );
+      expect(
+        events.map((e) => e.errorMessage),
+        contains('refresh_outcome_unknown'),
+      );
+      expect(
+        events.map((e) => e.errorMessage),
+        isNot(contains('auth/dpop_prover_unavailable')),
+      );
+      if (error != null) {
+        expect((error as SdkError).errorMessage, 'refresh_outcome_unknown');
+      }
+      await built.auth.refreshTokens().catchError((Object _) => null);
+      expect(built.refreshCalls, hasLength(1), reason: 'never a later resend');
+
+      await sub.cancel();
       built.auth.dispose();
     },
   );

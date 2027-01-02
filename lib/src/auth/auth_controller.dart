@@ -21,6 +21,7 @@ import '../oauth/pkce.dart'
 import '../oauth/redirect_uri_shape.dart' show callbackMatches;
 import 'auth_event.dart';
 import 'auth_state.dart';
+import 'bot_challenge.dart';
 import 'dpop_refresh.dart';
 import 'dpop_session.dart';
 import 'email_verification.dart';
@@ -154,6 +155,10 @@ class RakomiAuth extends ChangeNotifier {
   /// shorten them).
   @visibleForTesting
   List<Duration> signOutBackoff = kSignOutBackoff;
+
+  /// Times a refresh for its one immediate retry (tests replace the clocks).
+  @visibleForTesting
+  Duration Function() Function() refreshTimer = startRefreshTimer;
 
   /// How long a sign-in refused after the code exchange waits for the
   /// revocation of its refresh token before the refusal is returned (tests
@@ -446,8 +451,23 @@ class RakomiAuth extends ChangeNotifier {
 
   Future<void> _hydrate({required bool biometricChecked}) async {
     try {
-      final userJson = await adapter.storageRead(userKey(tenantId));
-      final hasRefresh = await adapter.storageRead(refreshTokenKey(tenantId));
+      final String? userJson;
+      final String? hasRefresh;
+      try {
+        userJson = await _readStored(userKey(tenantId));
+        hasRefresh = await _readRefreshToken();
+      } on _StorageUnavailable {
+        // Says nothing about the session: it stays, and the next getToken()
+        // reads again.
+        _restorePending = true;
+        _emit(
+          AuthEventType.restoreFailed,
+          AuthEventSeverity.warning,
+          errorMessage: _storageUnavailable.errorMessage,
+        );
+        _setState(const AuthStateError(_storageUnavailable));
+        return;
+      }
       if (hasRefresh == null) {
         _setState(const AuthStateUnauthenticated());
         _emit(AuthEventType.restoreFailed, AuthEventSeverity.info);
@@ -574,18 +594,70 @@ class RakomiAuth extends ChangeNotifier {
     await getToken();
   }
 
-  Future<AuthState> signIn({required String email, required String password}) {
+  /// Signs in with an email address and a password.
+  ///
+  /// [turnstileToken]: a Cloudflare Turnstile token solved for the `login`
+  /// action, required when [botChallenge] returns a configuration. It is
+  /// single-use, so solve a new one for each attempt. A refusal is
+  /// [SdkErrorCode.botChallengeFailed].
+  Future<AuthState> signIn({
+    required String email,
+    required String password,
+    String? turnstileToken,
+  }) {
     _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
-    return _signInPasswordFlow(email: email, password: password);
+    return _signInPasswordFlow(
+      email: email,
+      password: password,
+      turnstileToken: turnstileToken,
+    );
   }
 
+  /// Registers an account. [turnstileToken] is as in [signIn], solved for the
+  /// `register` action.
   Future<AuthState> signUp({
     required String email,
     required String password,
     required bool consent,
+    String? turnstileToken,
   }) {
     _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
-    return _signUpFlow(email: email, password: password, consent: consent);
+    return _signUpFlow(
+      email: email,
+      password: password,
+      consent: consent,
+      turnstileToken: turnstileToken,
+    );
+  }
+
+  ({BotChallengeConfig? config, DateTime until})? _botChallenge;
+
+  /// The Turnstile widget configuration when this environment requires a bot
+  /// challenge on [signIn] and [signUp] (`GET /v1/auth/config`), else `null`.
+  ///
+  /// Kept for five minutes; [refresh] asks the server again. Also `null` when
+  /// the server cannot be asked now: a call that needed a token then fails with
+  /// [SdkErrorCode.botChallengeFailed]. Never throws.
+  Future<BotChallengeConfig?> botChallenge({bool refresh = false}) async {
+    final known = _botChallenge;
+    if (!refresh && known != null && DateTime.now().isBefore(known.until)) {
+      return known.config;
+    }
+    try {
+      final r = await _http.getJson(
+        Uri.parse('$apiBaseUrl/v1/auth/config'),
+        headers: _apiKeyHeaders(),
+      );
+      if (r.statusCode != 200) return null;
+      final config = parseBotChallengeConfig(decodeJsonBody(r));
+      _botChallenge = (
+        config: config,
+        until: DateTime.now().add(const Duration(minutes: 5)),
+      );
+      return config;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Verify the email address with the token from the verification link.
@@ -737,9 +809,20 @@ class RakomiAuth extends ChangeNotifier {
     final lateRefresh = _refreshExchangeEpoch == endedEpoch
         ? _refreshExchangeSettled
         : null;
-    final refresh = await adapter.storageRead(refreshTokenKey(tenantId));
-    final clientId = await adapter.storageRead(oauthClientIdKey(tenantId));
-    final idToken = await adapter.storageRead(idTokenKey(tenantId));
+    // A storage that does not answer never holds up the local sign-out.
+    final unreadable = <String>{};
+    Future<String?> read(String key) async {
+      try {
+        return await _readStored(key);
+      } on _StorageUnavailable {
+        unreadable.add(key);
+        return null;
+      }
+    }
+
+    final refresh = await read(refreshTokenKey(tenantId));
+    final clientId = await read(oauthClientIdKey(tenantId));
+    final idToken = await read(idTokenKey(tenantId));
     // Capture the access token BEFORE `_localSignOut()` clears it —
     // `/v1/auth/logout` is `jwtAuth()`-guarded (Bearer access token).
     final accessToken = _accessToken;
@@ -750,7 +833,12 @@ class RakomiAuth extends ChangeNotifier {
 
     final client = (clientId == null || clientId.isEmpty) ? null : clientId;
     ({ServerSessionEnd end, SdkError? error}) server;
-    if (refresh != null && client != null) {
+    if (unreadable.contains(oauthClientIdKey(tenantId)) ||
+        (unreadable.contains(refreshTokenKey(tenantId)) &&
+            (client != null || accessToken == null))) {
+      // Which kind of session it was, or its token, is not known here.
+      server = (end: ServerSessionEnd.notConfirmed, error: _storageUnavailable);
+    } else if (refresh != null && client != null) {
       server = await _revokeClientRefreshToken(refresh, client);
     } else if (client == null && accessToken != null) {
       server = await _logoutFirstParty(accessToken);
@@ -791,12 +879,18 @@ class RakomiAuth extends ChangeNotifier {
     String? browserReason;
     if (!endBrowserSession) {
       browser = BrowserSessionEnd.notRequested;
-    } else if (client == null ||
-        (preferEphemeralBrowserSession &&
-            adapter.ephemeralBrowserSessionGuaranteed)) {
-      // An ephemeral browser that kept no cookie, or no browser sign-in. On
-      // Android an ephemeral tab is not guaranteed, so the login is ended
-      // there as for a persistent browser.
+    } else if (preferEphemeralBrowserSession &&
+        adapter.ephemeralBrowserSessionGuaranteed) {
+      // An ephemeral browser that kept no cookie. On Android an ephemeral tab
+      // is not guaranteed, so the login is ended there as for a persistent
+      // browser.
+      browser = BrowserSessionEnd.notNeeded;
+    } else if (unreadable.contains(oauthClientIdKey(tenantId))) {
+      // Whether the session came from the browser is not known here.
+      browser = BrowserSessionEnd.notEnded;
+      browserReason = _storageUnavailable.errorMessage;
+    } else if (client == null) {
+      // No browser sign-in.
       browser = BrowserSessionEnd.notNeeded;
     } else {
       // Without an ID token (a refresh that returned none, a session stored
@@ -1214,9 +1308,7 @@ class RakomiAuth extends ChangeNotifier {
   Future<String?> _signedInUserId() async {
     if (_state is AuthStateAuthenticated && _user != null) return _user!.id;
     try {
-      if (await adapter.storageRead(refreshTokenKey(tenantId)) == null) {
-        return null;
-      }
+      if (await _readRefreshToken() == null) return null;
       final snapshot = await adapter.storageRead(userKey(tenantId));
       if (snapshot == null) return '';
       return User.fromJson(jsonDecode(snapshot) as Map<String, Object?>).id;
@@ -1251,17 +1343,46 @@ class RakomiAuth extends ChangeNotifier {
   ///
   /// Answers like [signInWithMagicLink]. A 429 with the server code
   /// `ratelimit/resend_cooldown` carries [SdkErrorReason.resendCooldown]: a
-  /// code was sent to that address moments ago and is still valid.
+  /// code was sent to that address moments ago and is still valid. This app
+  /// can check that code only when it asked for it ([hasPendingEmailOtp]).
+  ///
+  /// The handle of the request is kept in memory until the code is used: a
+  /// code is checked only together with it, so only the app instance that
+  /// asked can use the code.
   Future<AuthState> signInWithEmailOtp(String email) {
     _emit(AuthEventType.signInAttempted, AuthEventSeverity.info);
     // Path is `/v1/auth/email-otp` — no `/send` suffix.
-    return _requestSignInMail('/v1/auth/email-otp', email);
+    return _requestSignInMail(
+      '/v1/auth/email-otp',
+      email,
+      onAnswer: (body) {
+        final challenge = body['challenge'];
+        if (challenge is! String || challenge.isEmpty) return false;
+        _emailOtpAsked = (
+          email: _normalizedEmailOtpAddress(email),
+          challenge: challenge,
+        );
+        return true;
+      },
+    );
   }
+
+  /// The last code request of this app instance; never stored.
+  ({String email, String challenge})? _emailOtpAsked;
+
+  static String _normalizedEmailOtpAddress(String email) =>
+      email.trim().toLowerCase();
+
+  /// Whether this app instance asked for the last code sent to [email] and
+  /// [verifyEmailOtp] can therefore check it. `false` after an app restart.
+  bool hasPendingEmailOtp(String email) =>
+      _emailOtpAsked?.email == _normalizedEmailOtpAddress(email);
 
   Future<AuthState> _requestSignInMail(
     String path,
     String email, {
     Map<String, Object?> extra = const <String, Object?>{},
+    bool Function(Map<String, Object?> body)? onAnswer,
   }) async {
     try {
       final r = await _http.postJson(
@@ -1287,6 +1408,15 @@ class RakomiAuth extends ChangeNotifier {
             code: SdkErrorCode.networkError,
             reason: SdkErrorReason.network,
             httpStatus: r.statusCode,
+          ),
+        );
+      }
+      if (onAnswer != null && !onAnswer(decodeJsonBody(r))) {
+        return _emitErrorState(
+          const SdkError(
+            code: SdkErrorCode.networkError,
+            reason: SdkErrorReason.network,
+            errorMessage: 'malformed_answer',
           ),
         );
       }
@@ -1497,7 +1627,9 @@ class RakomiAuth extends ChangeNotifier {
   /// [code] is the 6-digit code from the email, or a 10-digit code.
   ///
   /// Errors: a code that is not 6 or 10 digits is refused before any request
-  /// ([SdkErrorCode.invalidCredentials], `otp_format`); a wrong, expired or
+  /// ([SdkErrorCode.invalidCredentials], `otp_format`), and so is a code for
+  /// an address this app instance asked no code for (`otp_not_requested`,
+  /// see [hasPendingEmailOtp]); a wrong, expired or
   /// spent code, and an address locked after too many wrong codes, answer the
   /// same 401 ([SdkErrorCode.invalidCredentials], `otp_invalid`); a 429 is
   /// [SdkErrorCode.rateLimited] with [SdkError.retryAfter]; a 403 is
@@ -1517,12 +1649,26 @@ class RakomiAuth extends ChangeNotifier {
         ),
       );
     }
+    final asked = _emailOtpAsked;
+    if (asked == null || !hasPendingEmailOtp(email)) {
+      return _emitErrorState(
+        const SdkError(
+          code: SdkErrorCode.invalidCredentials,
+          reason: SdkErrorReason.unknown,
+          errorMessage: 'otp_not_requested',
+        ),
+      );
+    }
     try {
       final dpop = await signInHeaders('$apiBaseUrl/v1/auth/email-otp/verify');
       if (dpop.error != null) return _emitErrorState(dpop.error!);
       final r = await _http.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/email-otp/verify'),
-        <String, Object?>{'email': email, 'code': code},
+        <String, Object?>{
+          'email': email,
+          'code': code,
+          'challenge': asked.challenge,
+        },
         headers: dpop.headers,
       );
       _captureClockSkew(r);
@@ -1716,10 +1862,8 @@ class RakomiAuth extends ChangeNotifier {
           return null;
         }
       }
-      final token = await adapter.storageRead(refreshTokenKey(tenantId));
-      final storedClientId = await adapter.storageRead(
-        oauthClientIdKey(tenantId),
-      );
+      final token = await _readRefreshToken();
+      final storedClientId = await _readStored(oauthClientIdKey(tenantId));
       if (epoch != _sessionEpoch) {
         // Ended or replaced while the lock prompt or the reads ran: the token
         // read may be the one a sign-out is ending. Nothing is sent.
@@ -1732,7 +1876,10 @@ class RakomiAuth extends ChangeNotifier {
           AuthEventSeverity.info,
           errorMessage: 'no_refresh_token',
         );
-        await _localSignOut();
+        // After a refresh whose outcome is unknown the token was dropped, and
+        // the access token serves until it expires.
+        final live = _session;
+        if (live == null || live.isExpired()) await _localSignOut();
         completer.completeError(const _NoRefreshToken());
         return null;
       }
@@ -1750,6 +1897,14 @@ class RakomiAuth extends ChangeNotifier {
           AuthEventSeverity.security,
           errorMessage: dpopLoss.errorMessage,
         );
+        if (identical(dpopLoss, _dpopProverUnavailable)) {
+          // Nothing is sent; the session and its token stay for a later try.
+          if (_state is! AuthStateAuthenticated) {
+            _setState(AuthStateError(dpopLoss));
+          }
+          completer.completeError(dpopLoss);
+          return null;
+        }
         await _localSignOut();
         _setState(AuthStateError(dpopLoss));
         completer.completeError(dpopLoss);
@@ -1765,7 +1920,11 @@ class RakomiAuth extends ChangeNotifier {
       exchangeSettled = Completer<({ServerSessionEnd end, SdkError? error})?>();
       _refreshExchangeSettled = exchangeSettled.future;
       _refreshExchangeEpoch = epoch;
-      final exchange = await _exchangeWithOneImmediateRetry(token, epoch);
+      final exchange = await _exchangeWithOneImmediateRetry(
+        token,
+        storedClientId,
+        epoch,
+      );
       if (epoch != _sessionEpoch) {
         // The session ended or was replaced while the server answered:
         // nothing is stored or published, and tokens it issued are ended.
@@ -1832,6 +1991,30 @@ class RakomiAuth extends ChangeNotifier {
       // retry. Surface it as a distinct, rollback-actionable error.
       if (exchange.dpopError != null) {
         final dpopErr = exchange.dpopError!;
+        // The signer could not produce a proof and the refresh token was not
+        // spent (no request went out with it, or the one that did was refused
+        // with a nonce challenge; a retry after a possibly rotating answer is
+        // handled above as an unknown outcome). That is a client-side failure, not a
+        // security event: the session, the stored refresh token and the DPoP
+        // key are kept, and a later refresh may succeed once the keystore is
+        // usable again (as in the React Native and Swift SDKs).
+        if (dpopErr.errorClass == DpopRefreshErrorClass.dpopProverUnavailable) {
+          final err = SdkError(
+            code: SdkErrorCode.refreshFailed,
+            reason: SdkErrorReason.unknown,
+            errorMessage: dpopErr.code,
+          );
+          _emit(
+            AuthEventType.refreshFailed,
+            AuthEventSeverity.warning,
+            errorMessage: dpopErr.code,
+          );
+          if (_state is! AuthStateAuthenticated) {
+            _setState(AuthStateError(err));
+          }
+          completer.completeError(err);
+          return null;
+        }
         _emit(
           AuthEventType.refreshFailed,
           AuthEventSeverity.security,
@@ -1849,7 +2032,7 @@ class RakomiAuth extends ChangeNotifier {
           return null;
         }
         // `invalid_dpop_proof` / `invalid_refresh_token` ⇒ full local sign-out
-        // (the key is deleted) → re-login binds a new key. `dpop_prover_unavailable` ⇒ same (no usable session).
+        // (the key is deleted) → re-login binds a new key.
         await _localSignOut();
         // After a 2xx the SDK cannot use, the rotated refresh token that
         // answer carried (if readable) is ended.
@@ -1869,8 +2052,8 @@ class RakomiAuth extends ChangeNotifier {
               DpopRefreshErrorClass.invalidRefreshToken =>
                 SdkErrorReason.refreshRevoked,
               DpopRefreshErrorClass.network => SdkErrorReason.network,
-              // Both prover-unavailable and proof-rejected map to a re-bind path;
-              // the distinct wire code is carried on `errorMessage` for telemetry.
+              // A rejected proof maps to a re-bind path; the distinct wire code
+              // is carried on `errorMessage` for telemetry.
               _ => SdkErrorReason.unknown,
             },
             errorMessage: dpopErr.code,
@@ -1923,9 +2106,7 @@ class RakomiAuth extends ChangeNotifier {
           completer.completeError(
             SdkError(
               code: SdkErrorCode.refreshFailed,
-              reason: status == 401 && exchange.oauthError == null
-                  ? SdkErrorReason.refreshExpired
-                  : SdkErrorReason.refreshRevoked,
+              reason: SdkErrorReason.refreshRevoked,
               httpStatus: status,
               errorMessage: exchange.oauthError,
             ),
@@ -1951,8 +2132,21 @@ class RakomiAuth extends ChangeNotifier {
         final rotated = body['refresh_token'] as String?;
         if (rotated != null && rotated.isNotEmpty) {
           try {
-            await adapter.storageWrite(refreshTokenKey(tenantId), rotated);
+            await _writeRefreshToken(rotated, epoch);
           } catch (e) {
+            if (epoch != _sessionEpoch) {
+              // Ended or replaced while the token was written: a newer session
+              // is never cleared, and the tokens the server issued are ended.
+              exchangeSettled.complete(
+                await _discardRefreshedTokens(
+                  clientId: storedClientId,
+                  accessToken: accessToken,
+                  rotatedRefreshToken: rotated,
+                ),
+              );
+              _completeSessionEndedDuringRefresh(completer);
+              return null;
+            }
             // As on the normal path: the rotated token is not stored, so the
             // session is not claimed (the consumed one must not be sent again).
             final err = SdkError(
@@ -1961,7 +2155,13 @@ class RakomiAuth extends ChangeNotifier {
               errorMessage: 'storage_write_failed',
               cause: e,
             );
-            _setState(AuthStateError(err));
+            final cleared = await _endAfterFailedRotationWrite(
+              clientId: storedClientId,
+              accessToken: accessToken,
+              rotatedRefreshToken: rotated,
+            );
+            // A session signed in meanwhile is not covered by this error.
+            if (cleared == _sessionEpoch) _setState(AuthStateError(err));
             _emit(
               AuthEventType.refreshFailed,
               AuthEventSeverity.security,
@@ -1971,10 +2171,7 @@ class RakomiAuth extends ChangeNotifier {
             return null;
           }
           if (epoch != _sessionEpoch) {
-            final stored = await adapter.storageRead(refreshTokenKey(tenantId));
-            if (stored != null && constantTimeStringEquals(stored, rotated)) {
-              await adapter.storageDelete(refreshTokenKey(tenantId));
-            }
+            await _dropLateRefreshToken(epoch);
             exchangeSettled.complete(
               await _discardRefreshedTokens(
                 clientId: storedClientId,
@@ -2044,7 +2241,7 @@ class RakomiAuth extends ChangeNotifier {
       }
       try {
         await _storeDpopBinding();
-        await adapter.storageWrite(refreshTokenKey(tenantId), refreshToken);
+        await _writeRefreshToken(refreshToken, epoch);
       } catch (e) {
         if (epoch != _sessionEpoch) {
           // Ended while the token was written: nothing is reported over the
@@ -2068,7 +2265,17 @@ class RakomiAuth extends ChangeNotifier {
           errorMessage: 'storage_write_failed',
           cause: e,
         );
-        _setState(AuthStateError(err));
+        final rotated = body['refresh_token'] as String?;
+        var current = epoch;
+        if (rotated != null && rotated.isNotEmpty) {
+          current = await _endAfterFailedRotationWrite(
+            clientId: storedClientId,
+            accessToken: accessToken,
+            rotatedRefreshToken: rotated,
+          );
+        }
+        // A session signed in meanwhile is not covered by this error.
+        if (current == _sessionEpoch) _setState(AuthStateError(err));
         _emit(
           AuthEventType.refreshFailed,
           AuthEventSeverity.security,
@@ -2080,10 +2287,7 @@ class RakomiAuth extends ChangeNotifier {
       if (epoch != _sessionEpoch) {
         // A sign-out ran during the write: it read the old token or this one;
         // this one goes either way.
-        final stored = await adapter.storageRead(refreshTokenKey(tenantId));
-        if (stored != null && constantTimeStringEquals(stored, refreshToken)) {
-          await adapter.storageDelete(refreshTokenKey(tenantId));
-        }
+        await _dropLateRefreshToken(epoch);
         exchangeSettled.complete(
           await _discardRefreshedTokens(
             clientId: storedClientId,
@@ -2108,6 +2312,23 @@ class RakomiAuth extends ChangeNotifier {
       }
       completer.complete(_session!);
       return _session;
+    } on _StorageUnavailable {
+      // Read before anything is sent: the session and its token stay for a
+      // later try, and a user who is signed in stays signed in.
+      if (epoch != _sessionEpoch) {
+        _completeSessionEndedDuringRefresh(completer);
+        return null;
+      }
+      _emit(
+        AuthEventType.refreshFailed,
+        AuthEventSeverity.warning,
+        errorMessage: _storageUnavailable.errorMessage,
+      );
+      if (_state is! AuthStateAuthenticated) {
+        _setState(const AuthStateError(_storageUnavailable));
+      }
+      completer.completeError(_storageUnavailable);
+      return null;
     } catch (e, st) {
       // Catch-all for anything not already converted to a typed `SdkError`
       // above (an unexpected exception from a dependency, not a modeled HTTP/
@@ -2162,6 +2383,45 @@ class RakomiAuth extends ChangeNotifier {
         }
       }
     }
+  }
+
+  static const SdkError _storageUnavailable = SdkError(
+    code: SdkErrorCode.storageError,
+    reason: SdkErrorReason.storageUnavailable,
+    errorMessage: 'storage_unavailable',
+  );
+
+  /// The stored value, or `null` when there is none (or an empty one, see
+  /// [_drop]). A storage that throws does not answer now, which is not the
+  /// same.
+  Future<String?> _readStored(String key) async {
+    try {
+      final value = await adapter.storageRead(key);
+      return value == null || value.isEmpty ? null : value;
+    } catch (_) {
+      throw const _StorageUnavailable();
+    }
+  }
+
+  /// The rotated refresh token could not be stored, and the stored one is used
+  /// up: sent again it would count as reuse, for which the server revokes every
+  /// session of the user. The session ends on this device, and the tokens of
+  /// the answer are ended on the server. Completes with the epoch it cleared.
+  Future<int> _endAfterFailedRotationWrite({
+    required String? clientId,
+    required String accessToken,
+    required String rotatedRefreshToken,
+  }) async {
+    // The DPoP key stays until the logout below has used it.
+    final clearedEpoch = await _localSignOut(endDpopKey: false);
+    unawaited(
+      _endUnusedTokens(
+        clientId: clientId,
+        accessToken: accessToken,
+        refreshToken: rotatedRefreshToken,
+      ).whenComplete(() => _endDpopKey(clearedEpoch)),
+    );
+    return clearedEpoch;
   }
 
   void _completeSessionEndedDuringRefresh(Completer<Session> completer) {
@@ -2249,19 +2509,19 @@ class RakomiAuth extends ChangeNotifier {
   /// [_RefreshExchange.uncertainAfterStatus]. Never a third request.
   Future<_RefreshExchange> _exchangeWithOneImmediateRetry(
     String refreshToken,
+    String? clientId,
     int epoch,
   ) async {
-    final started = DateTime.now();
-    final first = await _performRefreshExchange(refreshToken);
+    final elapsed = refreshTimer();
+    final first = await _performRefreshExchange(refreshToken, clientId);
     final status = _retryOnceStatusOf(first);
     if (status == null) return first;
     // No retry once the session ended: the token may be the one a sign-out is
     // ending. The outcome of the first request stays unknown.
-    if (epoch != _sessionEpoch ||
-        DateTime.now().difference(started) > refreshRetryOnceDeadline) {
+    if (epoch != _sessionEpoch || elapsed() > refreshRetryOnceDeadline) {
       return _RefreshExchange(statusCode: status, uncertainAfterStatus: status);
     }
-    final second = await _performRefreshExchange(refreshToken);
+    final second = await _performRefreshExchange(refreshToken, clientId);
     if (_isSettledExchange(second)) return second;
     return _RefreshExchange(statusCode: status, uncertainAfterStatus: status);
   }
@@ -2303,15 +2563,15 @@ class RakomiAuth extends ChangeNotifier {
   /// (the existing downstream logic handles verify/persist/state) or a
   /// [DpopRefreshError] (the bound-path three-class failure — handled distinctly
   /// by the caller, never as a silent Bearer downgrade).
-  Future<_RefreshExchange> _performRefreshExchange(String refreshToken) async {
-    // A session issued to an OAuth client refreshes at the token endpoint with
-    // its client_id (RFC 6749 §6); the API refuses it at /v1/auth/refresh.
-    final storedClientId = await adapter.storageRead(
-      oauthClientIdKey(tenantId),
-    );
-    final clientId = (storedClientId == null || storedClientId.isEmpty)
-        ? null
-        : storedClientId;
+  ///
+  /// A session issued to an OAuth client ([clientId]) refreshes at the token
+  /// endpoint with its client_id (RFC 6749 §6); the API refuses it at
+  /// /v1/auth/refresh. The storage is not read here: a read that failed
+  /// between the two requests would hide that the first one was sent.
+  Future<_RefreshExchange> _performRefreshExchange(
+    String refreshToken,
+    String? clientId,
+  ) async {
     final String endpoint;
     if (clientId != null) {
       try {
@@ -2348,6 +2608,7 @@ class RakomiAuth extends ChangeNotifier {
       String? dpopProof,
     }) async {
       late final http.Response response;
+      var notSent = false;
       final headers = _apiKeyHeaders(
         dpopProof != null ? <String, String>{'DPoP': dpopProof} : null,
       );
@@ -2362,18 +2623,24 @@ class RakomiAuth extends ChangeNotifier {
                 },
                 headers: headers,
                 timeout: _refreshTimeout,
+                onNotSent: () => notSent = true,
               )
             : await _http.postJson(
                 Uri.parse(endpoint),
                 <String, Object?>{'refresh_token': refreshToken},
                 headers: headers,
                 timeout: _refreshTimeout,
+                onNotSent: () => notSent = true,
               );
       } catch (e) {
         return TokenPostResult(
           statusCode: 0,
           networkFailure: true,
-          requestNotSent: isRequestNeverSent(e, offline: offline),
+          requestNotSent: isRequestNeverSent(
+            e,
+            notSent: notSent,
+            offline: offline,
+          ),
         );
       }
       _captureClockSkew(response);
@@ -2597,19 +2864,37 @@ class RakomiAuth extends ChangeNotifier {
   }
 
   /// OpenID Connect Core §3.1.2.1 / §3.1.3.7: the (already verified) ID
-  /// token's `auth_time` against the requested [maxAge], on the
-  /// server-corrected clock. `null` when it satisfies the request.
-  String? _authTimeFailure(String idToken, int maxAge) {
+  /// token's `auth_time` against the requested [maxAge], counted from
+  /// [requestStartedAtSeconds] (the start of the authorization request, on the
+  /// server-corrected clock), not from the code exchange. `null` when it
+  /// satisfies the request; a request without its start time is refused.
+  String? _authTimeFailure(
+    String idToken,
+    int maxAge,
+    int? requestStartedAtSeconds,
+  ) {
     final Object? authTime;
     try {
       authTime = _decodeJwtPayload(idToken)['auth_time'];
     } catch (_) {
       return 'id_token_auth_time_missing';
     }
-    final now =
-        DateTime.now().millisecondsSinceEpoch ~/ 1000 + _clockSkewMs ~/ 1000;
-    return authTimeMaxAgeFailure(authTime, maxAge, now);
+    if (requestStartedAtSeconds == null) {
+      return 'id_token_request_start_missing';
+    }
+    return authTimeMaxAgeFailure(
+      authTime,
+      maxAge,
+      requestStartedAtSeconds,
+      correctedNowSeconds(),
+    );
   }
+
+  /// The current time in epoch seconds on the server-corrected clock: the one
+  /// an ID token's `auth_time` is compared on. Taken when an authorization
+  /// request starts, it is the `requestStartedAtSeconds` of [completeSignIn].
+  int correctedNowSeconds() =>
+      DateTime.now().millisecondsSinceEpoch ~/ 1000 + _clockSkewMs ~/ 1000;
 
   Map<String, Object?> _decodeJwtPayload(String token) {
     final parts = token.split('.');
@@ -2699,17 +2984,24 @@ class RakomiAuth extends ChangeNotifier {
   Future<AuthState> _signInPasswordFlow({
     required String email,
     required String password,
+    String? turnstileToken,
   }) async {
     try {
       final dpop = await signInHeaders('$apiBaseUrl/v1/auth/login');
       if (dpop.error != null) return _emitErrorState(dpop.error!);
       final r = await _http.postJson(
         Uri.parse('$apiBaseUrl/v1/auth/login'),
-        <String, Object?>{'email': email, 'password': password},
+        <String, Object?>{
+          'email': email,
+          'password': password,
+          'turnstile_token': ?turnstileToken,
+        },
         headers: dpop.headers,
       );
       _captureClockSkew(r);
       if (dpopProofRejected(r)) return _emitErrorState(dpopProofRejectedError);
+      final challenge = botChallengeError(r);
+      if (challenge != null) return _emitErrorState(challenge);
       if (r.statusCode == 401) {
         return _emitErrorState(
           const SdkError(
@@ -2757,6 +3049,7 @@ class RakomiAuth extends ChangeNotifier {
     required String email,
     required String password,
     required bool consent,
+    String? turnstileToken,
   }) async {
     try {
       final r = await _http.postJson(
@@ -2765,10 +3058,13 @@ class RakomiAuth extends ChangeNotifier {
           'email': email,
           'password': password,
           'consent': consent,
+          'turnstile_token': ?turnstileToken,
         },
         headers: _apiKeyHeaders(),
       );
       _captureClockSkew(r);
+      final challenge = botChallengeError(r);
+      if (challenge != null) return _emitErrorState(challenge);
       if (r.statusCode != 200 && r.statusCode != 201) {
         return _emitErrorState(
           const SdkError(
@@ -2830,8 +3126,10 @@ class RakomiAuth extends ChangeNotifier {
   ///
   /// [maxAge] is the `max_age` the authorization request carried (OpenID
   /// Connect Core §3.1.2.1, §3.1.3.7): the verified ID token is then required
-  /// and its `auth_time` must be within [maxAge] (5 minutes for `0`, the
-  /// window the server applies to it) plus one minute, and not more than one
+  /// and its `auth_time` must be within [maxAge] (`0` means a sign-in made
+  /// after the app started the authorization request) plus one minute, counted
+  /// from [requestStartedAtSeconds] (that start, from [correctedNowSeconds],
+  /// not the code exchange; required with [maxAge]), and not more than one
   /// minute in the future, otherwise [SdkErrorCode.signInFailed]
   /// (`id_token_missing`, `id_token_auth_time_missing`,
   /// `id_token_auth_time_too_old`, `id_token_auth_time_future`) and the
@@ -2848,6 +3146,7 @@ class RakomiAuth extends ChangeNotifier {
     Future<bool> Function(User to)? confirmAccountSwitch,
     String? nonce,
     int? maxAge,
+    int? requestStartedAtSeconds,
     bool dpopProofSent = false,
   }) => _completeSignIn(
     body,
@@ -2856,6 +3155,7 @@ class RakomiAuth extends ChangeNotifier {
     confirmAccountSwitch: confirmAccountSwitch,
     nonce: nonce,
     maxAge: maxAge,
+    requestStartedAtSeconds: requestStartedAtSeconds,
     dpopProofSent: dpopProofSent,
   );
 
@@ -2866,6 +3166,7 @@ class RakomiAuth extends ChangeNotifier {
     Future<bool> Function(User to)? confirmAccountSwitch,
     String? nonce,
     int? maxAge,
+    int? requestStartedAtSeconds,
     bool dpopProofSent = false,
   }) async {
     final access = body['access_token'] as String?;
@@ -2990,7 +3291,9 @@ class RakomiAuth extends ChangeNotifier {
         : idToken == null
         ? 'id_token_missing'
         : (nonce == null ? null : _nonceFailure(idToken, nonce)) ??
-              (maxAge == null ? null : _authTimeFailure(idToken, maxAge));
+              (maxAge == null
+                  ? null
+                  : _authTimeFailure(idToken, maxAge, requestStartedAtSeconds));
     if (failure != null) {
       final error = SdkError(
         code: SdkErrorCode.signInFailed,
@@ -3043,6 +3346,7 @@ class RakomiAuth extends ChangeNotifier {
     // write, so a refresh of the old one still in flight stores nothing over
     // it (and ends the tokens it got).
     final epoch = ++_sessionEpoch;
+    _lastSignInEpoch = epoch;
     await _dpopSession?.observeTokenType(
       body['token_type'] as String?,
       attachedProof: dpopProofSent,
@@ -3051,9 +3355,9 @@ class RakomiAuth extends ChangeNotifier {
       // The client marker goes first, so a stored refresh token is never
       // paired with another session's marker; if it cannot be written the
       // refresh token is not stored either.
-      await adapter.storageDelete(oauthClientIdKey(tenantId));
-      await adapter.storageDelete(idTokenKey(tenantId));
-      await adapter.storageDelete(dpopJktKey(tenantId));
+      await _mustDrop(oauthClientIdKey(tenantId));
+      await _mustDrop(idTokenKey(tenantId));
+      await _mustDrop(dpopJktKey(tenantId));
       if (oauthClientId != null) {
         await adapter.storageWrite(oauthClientIdKey(tenantId), oauthClientId);
       }
@@ -3063,28 +3367,33 @@ class RakomiAuth extends ChangeNotifier {
       // The binding goes before the refresh token: a stored token is never
       // paired with another session's (or no) binding.
       await _storeDpopBinding();
-      await adapter.storageWrite(refreshTokenKey(tenantId), refresh);
+      await _writeRefreshToken(refresh, epoch);
     } catch (e) {
-      await adapter.storageDelete(refreshTokenKey(tenantId));
-      await adapter.storageDelete(dpopJktKey(tenantId));
-      return _emitErrorState(
-        SdkError(
-          code: SdkErrorCode.storageError,
-          reason: SdkErrorReason.unknown,
-          errorMessage: 'storage_write_failed',
-          cause: e,
-        ),
-      );
+      // Ended meanwhile: handled below, without an error over what came after.
+      if (epoch == _sessionEpoch) {
+        await _deleteRefreshToken(epoch);
+        if (_lastSignInEpoch == epoch) await _drop(dpopJktKey(tenantId));
+        return _emitErrorState(
+          SdkError(
+            code: SdkErrorCode.storageError,
+            reason: SdkErrorReason.unknown,
+            errorMessage: 'storage_write_failed',
+            cause: e,
+          ),
+        );
+      }
     }
     if (epoch != _sessionEpoch) {
       // A sign-out ran during the writes: it read these tokens or the old
       // ones; these go either way.
-      final stored = await adapter.storageRead(refreshTokenKey(tenantId));
-      if (stored != null && constantTimeStringEquals(stored, refresh)) {
-        await adapter.storageDelete(refreshTokenKey(tenantId));
-        await adapter.storageDelete(oauthClientIdKey(tenantId));
-        await adapter.storageDelete(idTokenKey(tenantId));
-        await adapter.storageDelete(dpopJktKey(tenantId));
+      await _dropLateRefreshToken(epoch);
+      for (final key in <String>[
+        oauthClientIdKey(tenantId),
+        idTokenKey(tenantId),
+        dpopJktKey(tenantId),
+      ]) {
+        // What a sign-in made since then stored is its own.
+        if (_lastSignInEpoch == epoch) await _tryDelete(key);
       }
       return _signInEndedMeanwhile(
         access,
@@ -3194,15 +3503,22 @@ class RakomiAuth extends ChangeNotifier {
     if (session != null && session.isBound && jkt != null) {
       await adapter.storageWrite(dpopJktKey(tenantId), jkt);
     } else {
-      await adapter.storageDelete(dpopJktKey(tenantId));
+      await _mustDrop(dpopJktKey(tenantId));
     }
   }
 
+  static const SdkError _dpopProverUnavailable = SdkError(
+    code: SdkErrorCode.refreshFailed,
+    reason: SdkErrorReason.unknown,
+    errorMessage: 'dpop_prover_unavailable',
+  );
+
   /// Checks a stored session's DPoP binding against the key of this run.
   /// `null` when the session is not bound, or its key is back; otherwise the
-  /// error that ends it ([SdkErrorReason.dpopKeyLost]).
+  /// error that ends it ([SdkErrorReason.dpopKeyLost]), or, when the key store
+  /// does not answer now, one that keeps it ([_dpopProverUnavailable]).
   Future<SdkError?> _dpopBindingLoss() async {
-    final persisted = await adapter.storageRead(dpopJktKey(tenantId));
+    final persisted = await _readStored(dpopJktKey(tenantId));
     if (persisted == null || persisted.isEmpty) return null;
     final session = _dpopSession;
     if (session == null) {
@@ -3213,7 +3529,12 @@ class RakomiAuth extends ChangeNotifier {
       );
     }
     if (session.isBound && session.boundJkt == persisted) return null;
-    if (await session.restoreBound(persisted)) return null;
+    try {
+      if (await session.restoreBound(persisted)) return null;
+    } catch (_) {
+      // Says nothing about the key: one that is gone comes back as another.
+      return _dpopProverUnavailable;
+    }
     return const SdkError(
       code: SdkErrorCode.refreshFailed,
       reason: SdkErrorReason.dpopKeyLost,
@@ -3375,7 +3696,8 @@ class RakomiAuth extends ChangeNotifier {
       await _localSignOut();
       return;
     }
-    await adapter.storageDelete(refreshTokenKey(tenantId));
+    await _deleteRefreshToken(epoch);
+    if (epoch != _sessionEpoch) return;
     _staleEndTimer?.cancel();
     _staleEndTimer = Timer(remaining, () {
       if (epoch == _sessionEpoch) unawaited(_localSignOut());
@@ -3395,6 +3717,97 @@ class RakomiAuth extends ChangeNotifier {
     });
   }
 
+  /// Set while the stored refresh token was used or its session ended and the
+  /// storage neither deleted nor emptied it: it is never sent. A stored new
+  /// token clears this.
+  bool _refreshSlotUntrusted = false;
+
+  /// The epoch of the session whose refresh token was stored last; `null` once
+  /// it was dropped.
+  int? _refreshSlotEpoch;
+
+  /// The epoch of the last sign-in that replaced the stored session.
+  int? _lastSignInEpoch;
+
+  Future<void> _refreshSlotTail = Future<void>.value();
+
+  /// Runs [body] alone on the stored refresh token, in the order of the calls:
+  /// a write or a delete for one session never lands on the token of the next.
+  Future<void> _onRefreshSlot(Future<void> Function() body) {
+    final run = _refreshSlotTail.then((_) => body());
+    _refreshSlotTail = run.then((_) {}, onError: (Object _) {});
+    return run;
+  }
+
+  /// Stores the refresh token of the session of [epoch]. One that has ended
+  /// stores nothing: its caller sees the epoch and ends the token.
+  Future<void> _writeRefreshToken(String token, int epoch) =>
+      _onRefreshSlot(() async {
+        if (epoch != _sessionEpoch) return;
+        await adapter.storageWrite(refreshTokenKey(tenantId), token);
+        _refreshSlotEpoch = epoch;
+        if (epoch == _sessionEpoch) _refreshSlotUntrusted = false;
+      });
+
+  /// Drops the stored refresh token on behalf of the session of [epoch], unless
+  /// a later session stored its own. Never throws.
+  Future<void> _deleteRefreshToken(int epoch) => _onRefreshSlot(() async {
+    final stored = _refreshSlotEpoch;
+    if (stored != null && stored > epoch) return;
+    await _dropRefreshSlot();
+  });
+
+  /// Drops the refresh token the session of [epoch] stored, if it is still the
+  /// stored one. Never throws.
+  Future<void> _dropLateRefreshToken(int epoch) => _onRefreshSlot(() async {
+    if (_refreshSlotEpoch == epoch) await _dropRefreshSlot();
+  });
+
+  /// Only inside [_onRefreshSlot].
+  Future<void> _dropRefreshSlot() async {
+    final dropped = await _drop(refreshTokenKey(tenantId));
+    _refreshSlotEpoch = null;
+    _refreshSlotUntrusted = !dropped;
+  }
+
+  /// Whether [key] was deleted. One that was not never stops the rest of a
+  /// clear.
+  Future<bool> _tryDelete(String key) async {
+    try {
+      await adapter.storageDelete(key);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Deletes [key]. A value the storage does not delete is overwritten with an
+  /// empty one, which every read takes for no value, also after a restart.
+  /// `false` when the value is still there. Never throws.
+  Future<bool> _drop(String key) async {
+    if (await _tryDelete(key)) return true;
+    try {
+      if (await _readStored(key) == null) return true;
+    } on _StorageUnavailable {
+      // Whether there is a value is unknown: overwrite it.
+    }
+    try {
+      await adapter.storageWrite(key, '');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// [_drop] for a value that must not stay beside the session being stored.
+  Future<void> _mustDrop(String key) async {
+    if (!await _drop(key)) throw StateError('storage_delete_failed');
+  }
+
+  /// The stored refresh token when it may be sent; see [_readStored].
+  Future<String?> _readRefreshToken() async =>
+      _refreshSlotUntrusted ? null : _readStored(refreshTokenKey(tenantId));
+
   Future<int> _clearLocalSession({required bool endDpopKey}) async {
     final epoch = ++_sessionEpoch;
     _staleEndTimer?.cancel();
@@ -3403,13 +3816,13 @@ class RakomiAuth extends ChangeNotifier {
     _accessToken = null;
     _session = null;
     _user = null;
-    await adapter.storageDelete(refreshTokenKey(tenantId));
-    await adapter.storageDelete(oauthClientIdKey(tenantId));
-    await adapter.storageDelete(idTokenKey(tenantId));
-    await adapter.storageDelete(dpopJktKey(tenantId));
-    await adapter.storageDelete(userKey(tenantId));
-    await adapter.storageDelete(sessionKey(tenantId));
-    await adapter.storageDelete(magicLinkPendingKey(tenantId));
+    await _deleteRefreshToken(epoch);
+    await _drop(oauthClientIdKey(tenantId));
+    await _drop(idTokenKey(tenantId));
+    await _drop(dpopJktKey(tenantId));
+    await _drop(userKey(tenantId));
+    await _tryDelete(sessionKey(tenantId));
+    await _tryDelete(magicLinkPendingKey(tenantId));
     _magicLinkMfaBinding = null;
     // sibling RakomiProvider mounts (other
     // tenants) MUST be unaffected. Storage keys are tenant-scoped, so we
@@ -3521,6 +3934,10 @@ class RakomiAuth extends ChangeNotifier {
     _eventsController.close();
     super.dispose();
   }
+}
+
+class _StorageUnavailable implements Exception {
+  const _StorageUnavailable();
 }
 
 class _NoRefreshToken implements Exception {

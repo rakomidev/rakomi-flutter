@@ -92,6 +92,10 @@ extension RakomiOAuthFlow on RakomiAuth {
       return _failClosed(e.errorMessage ?? 'authorization_endpoint_missing');
     }
 
+    // The authorization request starts here: the ID token's `auth_time` is
+    // counted from this moment (OIDC Core §3.1.3.7), however long the user
+    // takes in the browser. It stays in this call, which runs the whole flow.
+    final requestStartedAtSeconds = correctedNowSeconds();
     final persisted = PersistedOAuthState(tenantId: tenantId, adapter: adapter);
     final bundle = await persisted.begin();
     // OpenID Connect Core §3.1.2.1 `nonce`: the ID token of this sign-in must
@@ -161,6 +165,10 @@ extension RakomiOAuthFlow on RakomiAuth {
       clientId: id,
       nonce: nonce,
       maxAge: authentication?.maxAge,
+      resource: requested.resource == null
+          ? null
+          : AuthenticationRequest.canonicalResource(requested.resource!),
+      requestStartedAtSeconds: requestStartedAtSeconds,
     );
   }
 
@@ -194,6 +202,8 @@ extension RakomiOAuthFlow on RakomiAuth {
     required String clientId,
     required String nonce,
     int? maxAge,
+    String? resource,
+    required int requestStartedAtSeconds,
   }) async {
     // The answer must arrive at the redirect URI this flow sent: same scheme,
     // host, port and path (the browser matches a private-use callback on its
@@ -222,6 +232,11 @@ extension RakomiOAuthFlow on RakomiAuth {
     if ((callback.queryParametersAll['iss']?.length ?? 0) > 1) {
       // Two `iss` values: which one the response means is not decidable.
       issError = 'iss_duplicate';
+    } else if ((callback.queryParametersAll['state']?.length ?? 0) > 1) {
+      // RFC 6749 §3.1: a response parameter comes once.
+      issError = 'state_duplicate';
+    } else if ((callback.queryParametersAll['code']?.length ?? 0) > 1) {
+      issError = 'code_duplicate';
     } else if (iss != null) {
       // RFC 9207 §2.4: simple string comparison, no normalisation.
       issError = iss == issuer ? null : 'iss_mismatch';
@@ -301,6 +316,7 @@ extension RakomiOAuthFlow on RakomiAuth {
         'code_verifier': validation.verifier!,
         'redirect_uri': redirectUri,
         'client_id': clientId,
+        'resource': ?resource,
       });
       final exchangeError = exchange.error;
       if (exchangeError != null) {
@@ -336,6 +352,7 @@ extension RakomiOAuthFlow on RakomiAuth {
         oauthClientId: clientId,
         nonce: nonce,
         maxAge: maxAge,
+        requestStartedAtSeconds: requestStartedAtSeconds,
         dpopProofSent: exchange.dpopProof,
       );
     } catch (e) {

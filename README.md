@@ -200,6 +200,27 @@ XSS in your app reads the token. Mitigations:
 - `Trusted Types` if your bundler emits sinks.
 - Treat Web differently: shorter token lifetimes, more aggressive refresh.
 
+## Bot challenge (Cloudflare Turnstile)
+
+An environment can require a Cloudflare Turnstile token on password sign-in and sign-up with a publishable key.
+`RakomiAuth.botChallenge()` returns its `siteKey` when it does, else `null`.
+
+- **Web**: `RakomiSignInForm` renders the widget and enables the submit button once it is solved. The script is loaded only
+  then, from `https://challenges.cloudflare.com`; under a Content Security Policy allow that origin in `script-src` and
+  `frame-src`.
+- **iOS and Android**: the SDK renders no widget. Obtain a token in your app, solved on a host of one of the environment's
+  allowed redirect URIs, and pass it on:
+
+```dart
+RakomiSignInForm(turnstileTokenProvider: (action) => obtainToken(action.name));
+
+await auth.signIn(email: email, password: password, turnstileToken: token);
+await auth.signUp(email: email, password: password, consent: true, turnstileToken: token);
+```
+
+A token is solved for one action (`login` or `register`) and is single-use. A refusal is `SdkErrorCode.botChallengeFailed` with
+the reason `challengeMissing`, `challengeInvalid` or `challengeUnavailable`.
+
 ## Compliance posture
 
 - **CRA** (Reg. 2024/2847): coordinated vulnerability disclosure via

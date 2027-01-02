@@ -3,32 +3,38 @@
 /// passes the current time.
 library;
 
-/// How recent a sign-in Rakomi accepts for `max_age=0` (and `prompt=login`),
-/// in seconds: the ID token's `auth_time` is checked against this window for
-/// `maxAge: 0`.
-const int kMaxAgeZeroWindowSeconds = 300;
-
 /// Clock tolerance on the ID token's `auth_time`, in seconds, both ways (older
 /// than `max_age` allows, and in the future). Every Rakomi SDK uses the same
 /// value.
 const int kAuthTimeClockToleranceSeconds = 60;
 
-/// Why [authTime] fails a request that carried [maxAge] at [nowSeconds]:
+/// Why [authTime] fails a request that carried [maxAge] and started at
+/// [requestStartedAtSeconds] (checked at [nowSeconds]):
 /// `id_token_auth_time_missing` (not a finite number),
-/// `id_token_auth_time_too_old` (older than [maxAge], or the 5-minute window
-/// for `0`, plus the tolerance) or `id_token_auth_time_future` (later than now
-/// plus the tolerance). `null` when it satisfies the request.
-String? authTimeMaxAgeFailure(Object? authTime, int maxAge, int nowSeconds) {
+/// `id_token_auth_time_too_old` (older than [maxAge] before the request
+/// started, plus the tolerance; [maxAge] is read literally, so `0` means a
+/// sign-in made after the request started) or `id_token_auth_time_future`
+/// (later than now plus the tolerance). `null` when it satisfies the request.
+///
+/// The age is counted from the start of the authorization request, not from the
+/// code exchange: a user who takes minutes on the sign-in or consent page
+/// still passes.
+String? authTimeMaxAgeFailure(
+  Object? authTime,
+  int maxAge,
+  int requestStartedAtSeconds,
+  int nowSeconds,
+) {
   if (authTime is! num || !authTime.isFinite) {
     return 'id_token_auth_time_missing';
   }
-  final bound = maxAge == 0 ? kMaxAgeZeroWindowSeconds : maxAge;
-  // Compared against bounds computed from now: no conversion or subtraction
+  // Compared against bounds computed from the request start and now: no conversion or subtraction
   // of an extreme auth_time that could overflow.
   if (authTime > nowSeconds + kAuthTimeClockToleranceSeconds) {
     return 'id_token_auth_time_future';
   }
-  return authTime < nowSeconds - bound - kAuthTimeClockToleranceSeconds
+  return authTime <
+          requestStartedAtSeconds - maxAge - kAuthTimeClockToleranceSeconds
       ? 'id_token_auth_time_too_old'
       : null;
 }

@@ -36,6 +36,9 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   final StreamController<bool> _connectivity =
       StreamController<bool>.broadcast();
 
+  /// Takes the place of [mockClient], which reads every request whole.
+  http.Client? client;
+
   http_test.MockClient mockClient = http_test.MockClient((
     http.Request r,
   ) async {
@@ -47,7 +50,13 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   });
 
   @override
-  Future<String?> storageRead(String key) async => _secure[key];
+  Future<String?> storageRead(String key) async {
+    await beforeRead?.call(key);
+    return _secure[key];
+  }
+
+  /// Awaited before every read (throw to fail the read).
+  Future<void> Function(String key)? beforeRead;
 
   /// Awaited before every write (throw to fail the write).
   Future<void> Function(String key, String value)? beforeWrite;
@@ -160,7 +169,7 @@ class FakeRakomiNativeAdapter extends RakomiNativeAdapter {
   Stream<bool> get connectivityChanges => _connectivity.stream;
 
   @override
-  Object get httpClient => mockClient;
+  Object get httpClient => client ?? mockClient;
 
   @override
   Future<void> dispose() async {
