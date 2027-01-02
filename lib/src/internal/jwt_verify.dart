@@ -40,6 +40,11 @@ import 'package:dart_jsonwebtoken/dart_jsonwebtoken.dart' as djw;
 
 const int _maxClockSkewMs = 5 * 60 * 1000;
 
+/// How far ahead `iat` and `nbf` may be. The issuer stamps both with the
+/// second it signs in, and the clock corrected by a `Date` header (whole
+/// seconds) reads up to a second less, so a token just issued is ahead of it.
+const Duration _issuedAheadTolerance = Duration(seconds: 30);
+
 /// The header `typ` of an access token (RFC 9068 §2.1).
 const String kAccessTokenJwtTyp = 'at+jwt';
 
@@ -295,7 +300,7 @@ class JwtVerifier {
       return const JwtVerifyError(JwtVerifyErrorReason.notYetIssued);
     }
     final iatAt = DateTime.fromMillisecondsSinceEpoch(iat * 1000, isUtc: true);
-    if (iatAt.isAfter(adjustedNow.add(const Duration(seconds: 30)))) {
+    if (iatAt.isAfter(adjustedNow.add(_issuedAheadTolerance))) {
       return const JwtVerifyError(JwtVerifyErrorReason.notYetIssued);
     }
 
@@ -305,7 +310,7 @@ class JwtVerifier {
         nbf * 1000,
         isUtc: true,
       );
-      if (adjustedNow.isBefore(nbfAt)) {
+      if (nbfAt.isAfter(adjustedNow.add(_issuedAheadTolerance))) {
         return const JwtVerifyError(JwtVerifyErrorReason.notYetValid);
       }
     }

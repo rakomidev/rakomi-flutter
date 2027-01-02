@@ -13,6 +13,7 @@
 // never a mock that already assumes success).
 
 import 'dart:convert';
+import 'dart:io' show HttpDate;
 
 import 'package:crypto/crypto.dart' show sha256;
 
@@ -100,6 +101,7 @@ String _signAccessToken({
   Duration issuedAgo = Duration.zero,
   Duration lifetime = const Duration(minutes: 15),
   String sub = 'usr_001',
+  bool notBefore = false,
 }) {
   final privateKey = testRsaPrivateKey();
   final iat = DateTime.now().toUtc().subtract(issuedAgo);
@@ -110,6 +112,7 @@ String _signAccessToken({
       'sub': sub,
       'email': 'john@example.com',
       'iat': iat.millisecondsSinceEpoch ~/ 1000,
+      if (notBefore) 'nbf': iat.millisecondsSinceEpoch ~/ 1000,
       'exp': iat.add(lifetime).millisecondsSinceEpoch ~/ 1000,
     },
     header: <String, Object?>{'alg': 'RS256', 'typ': 'at+jwt', 'kid': 'k1'},
@@ -148,7 +151,78 @@ http.Response _tokenResponse({
   );
 }
 
+/// The same answer as the API gives it: `nbf` is the second of the signing, and the `Date` header, in whole seconds, makes the corrected clock
+/// read about a second less than the issuer's.
+http.Response _freshTokenResponse() {
+  final answer = _tokenResponse(accessToken: _signAccessToken(notBefore: true));
+  final date = DateTime.now().toUtc().subtract(const Duration(seconds: 1));
+  return http.Response(
+    answer.body,
+    200,
+    headers: <String, String>{...answer.headers, 'date': HttpDate.format(date)},
+  );
+}
+
 void main() {
+  group('a token signed in the second it is checked', () {
+    test('signs in with a password and with a code', () async {
+      final built = _buildAuth({
+        '/v1/auth/login': (r) => _freshTokenResponse(),
+        '/v1/auth/email-otp/verify': (r) => _freshTokenResponse(),
+      });
+      expect(
+        await built.auth.signIn(email: 'john@example.com', password: 'x'),
+        isA<AuthStateAuthenticated>(),
+      );
+      expect(
+        await _verifyAsked(built.auth, code: '123456'),
+        isA<AuthStateAuthenticated>(),
+      );
+    });
+
+    test('is kept by a refresh', () async {
+      final built = _buildAuth({
+        '/v1/auth/login': (r) => _tokenResponse(
+          accessToken: _signAccessToken(lifetime: const Duration(seconds: 2)),
+        ),
+        '/v1/auth/refresh': (r) => _freshTokenResponse(),
+      });
+      await built.auth.signIn(email: 'john@example.com', password: 'x');
+      expect(await built.auth.getToken(), isNotNull);
+      expect(
+        built.requests.map((r) => r.url.path),
+        contains('/v1/auth/refresh'),
+      );
+      expect(built.auth.authState, isA<AuthStateAuthenticated>());
+    });
+  });
+
+  test(
+    'a refused access token says why on the event, without the token',
+    () async {
+      final built = _buildAuth({
+        '/v1/auth/login': (r) =>
+            _tokenResponse(accessToken: _expiredAccessToken()),
+      });
+      final events = <AuthEvent>[];
+      final sub = built.auth.events.listen(events.add);
+      final state = await built.auth.signIn(
+        email: 'john@example.com',
+        password: 'x',
+      );
+      await pumpEventQueue();
+      await sub.cancel();
+      expect(
+        (state as AuthStateError).error.errorMessage,
+        'access_token_verify_failed',
+      );
+      final failed = events.singleWhere(
+        (e) => e.type == AuthEventType.signInFailed,
+      );
+      expect(failed.metadata, {'tokenRefusal': 'expired'});
+    },
+  );
+
   group('login — POST /v1/auth/login', () {
     test(
       'sends the publishable key as X-API-Key (apiKeyAuth() contract)',
